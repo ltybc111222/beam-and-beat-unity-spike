@@ -1,11 +1,12 @@
 {
   "dependencies": {
-    "com.unity.render-pipelines.universal": "17.3.0",
+    "com.unity.cinemachine": "3.1.8",
     "com.unity.modules.androidjni": "1.0.0",
     "com.unity.modules.imgui": "1.0.0",
     "com.unity.modules.jsonserialize": "1.0.0",
     "com.unity.modules.particlesystem": "1.0.0",
     "com.unity.modules.physics": "1.0.0",
-    "com.unity.modules.screencapture": "1.0.0"
+    "com.unity.modules.screencapture": "1.0.0",
+    "com.unity.render-pipelines.universal": "17.3.0"
   }
 }

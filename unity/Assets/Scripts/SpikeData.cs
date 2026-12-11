@@ -2,7 +2,10 @@ using System;
 
 namespace BeamBeat.Spike
 {
-    /// <summary>Сцена стенда из web/tools/export-room.ts. Правая система координат, Y вверх.</summary>
+    /// <summary>
+    /// Сцена из web/tools/export-room.ts. Правая система координат, Y вверх. Поля после lit есть только у новых
+    /// выгрузок (зал): у room.json их нет, JsonUtility оставляет значения по умолчанию.
+    /// </summary>
     [Serializable]
     public class SpikeData
     {
@@ -14,6 +17,49 @@ namespace BeamBeat.Spike
         public LightData[] lights;
         public float focusE;
         public bool lit;
+        /// <summary>раскладка: stand, kit, hall</summary>
+        public string layout;
+        /// <summary>где герой стоит в начале (x, z, поворот в радианах, как у веба)</summary>
+        public PlaceData start;
+        /// <summary>где стоял герой, когда снимали dynamics</summary>
+        public PlaceData heroAt;
+        /// <summary>факел относительно героя в его местной системе</summary>
+        public float[] torchOffset;
+        /// <summary>щель верхнего света: только картинка</summary>
+        public SkylightData skylight;
+        /// <summary>свободные источники: только картинка, без теней</summary>
+        public AccentData[] accents;
+    }
+
+    [Serializable]
+    public class PlaceData
+    {
+        public float x;
+        public float z;
+        public float yaw;
+    }
+
+    [Serializable]
+    public class SkylightData
+    {
+        public float minX;
+        public float maxX;
+        public float minZ;
+        public float maxZ;
+        /// <summary>высота потолка, м</summary>
+        public float y;
+        public float[] dir;
+        public float[] color;
+    }
+
+    [Serializable]
+    public class AccentData
+    {
+        public float[] pos;
+        public float[] color;
+        public float radius;
+        /// <summary>площадь светящейся плоскости, м²; 0 — точка</summary>
+        public float area;
     }
 
     [Serializable]
@@ -32,6 +78,12 @@ namespace BeamBeat.Spike
         public bool shell;
         /// <summary>фокус тонкой линзы, м</summary>
         public float focal;
+        /// <summary>герой сквозь него не проходит</summary>
+        public bool obstacle;
+        /// <summary>потолок: в плане сверху не рисуется</summary>
+        public bool ceiling;
+        /// <summary>0 простая, 1 бетон, 2 камень, 3 небо, 4 стекло, 5 плита пола, 6 монолит</summary>
+        public int surface;
     }
 
     [Serializable]

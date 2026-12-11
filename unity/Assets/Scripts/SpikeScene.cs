@@ -236,7 +236,7 @@ namespace BeamBeat.Spike
                 bool atlas = photons != null && !isEmissive && !isGlass;
                 Material src = isEmissive ? emissive : isGlass ? glass : atlas ? litPhoton : lit;
                 string boxName = string.IsNullOrEmpty(p.name) ? "box" : p.name;
-                GameObject go = atlas ? AtlasBox(boxName, pi, p, src) : Box(boxName, P(p.c), P(p.az), P(p.ay), p.h, src);
+                GameObject go = atlas ? SpikeMesh.AtlasBox(boxName, pi, p, src, photons) : Box(boxName, P(p.c), P(p.az), P(p.ay), p.h, src);
                 Material m = go.GetComponent<MeshRenderer>().material;
                 // цвета сцены линейные, а Unity считает цвет материала заданным в sRGB и сам переводит его в линейный:
                 // без .gamma поверхности выходили темнее, чем у веба, и не сходились с отсветом фотонов
@@ -288,53 +288,6 @@ namespace BeamBeat.Spike
             if (!off.Contains("bloom")) BuildPost();
             else camData.renderPostProcessing = false;
             for (int i = 1; i < mult; i++) BuildLoadCamera(i);
-        }
-
-        /// <summary>
-        /// Коробка с uv в атласе света: у каждой грани свой прямоугольник, как в сетке комнаты у веба (roomMesh.ts).
-        /// Вершины в местных координатах куба со стороной 1. Местная ось X смотрит против оси ax стенда: так
-        /// LookRotation достраивает правую тройку после зеркала по Z, поэтому первая координата со знаком минус.
-        /// </summary>
-        private GameObject AtlasBox(string name, int prim, PrimData p, Material m)
-        {
-            var verts = new Vector3[24];
-            var normals = new Vector3[24];
-            var uvs = new Vector2[24];
-            var tris = new int[36];
-            var q = new float[3];
-            var nl = new float[3];
-            for (int f = 0; f < 6; f++)
-            {
-                int k = f >> 1, u = SpikePhotons.UAxis(k), v = SpikePhotons.VAxis(k);
-                float sg = f % 2 == 0 ? 1f : -1f;
-                nl[0] = nl[1] = nl[2] = 0f;
-                nl[k] = sg;
-                var normal = new Vector3(-nl[0], nl[1], nl[2]);
-                for (int c = 0; c < 4; c++)
-                {
-                    float cu = c == 1 || c == 2 ? 1f : 0f, cv = c >= 2 ? 1f : 0f;
-                    q[k] = sg * 0.5f;
-                    q[u] = cu - 0.5f;
-                    q[v] = cv - 0.5f;
-                    verts[f * 4 + c] = new Vector3(-q[0], q[1], q[2]);
-                    normals[f * 4 + c] = normal;
-                    uvs[f * 4 + c] = photons.FaceUv(prim, f, cu, cv);
-                }
-                // лицевая сторона у Unity: (b − a) × (c − a) смотрит по нормали
-                int a0 = f * 4;
-                bool keep = Vector3.Dot(Vector3.Cross(verts[a0 + 1] - verts[a0], verts[a0 + 2] - verts[a0]), normal) > 0f;
-                int[] order = keep ? new[] { 0, 1, 2, 0, 2, 3 } : new[] { 0, 2, 1, 0, 3, 2 };
-                for (int i = 0; i < 6; i++) tris[f * 6 + i] = a0 + order[i];
-            }
-            var mesh = new Mesh { name = name + "-atlas", vertices = verts, normals = normals, uv = uvs, triangles = tris };
-            mesh.RecalculateBounds();
-
-            var go = new GameObject(name);
-            go.AddComponent<MeshFilter>().sharedMesh = mesh;
-            go.AddComponent<MeshRenderer>().sharedMaterial = m;
-            go.transform.SetPositionAndRotation(P(p.c), Quaternion.LookRotation(P(p.az), P(p.ay)));
-            go.transform.localScale = new Vector3(p.h[0], p.h[1], p.h[2]) * 2f;
-            return go;
         }
 
         private static GameObject Box(string name, Vector3 c, Vector3 forward, Vector3 up, float[] h, Material m)

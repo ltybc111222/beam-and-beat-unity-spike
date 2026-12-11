@@ -61,6 +61,8 @@ namespace BeamBeat.Spike
         private readonly LightData[] lights;
         private int[] faceRect;
         private ComputeBuffer prims, faces, texFace, acc, accum;
+        private PrimGpu[] packed;
+        private int staticCount;
         private int texels;
         private int frame;
         private int still;
@@ -183,7 +185,8 @@ namespace BeamBeat.Spike
         {
             DynData[] dyn = data.dynamics ?? new DynData[0];
             int total = data.prims.Length + dyn.Length;
-            var packed = new PrimGpu[total];
+            staticCount = data.prims.Length;
+            packed = new PrimGpu[total];
             for (int i = 0; i < data.prims.Length; i++)
             {
                 PrimData b = data.prims[i];
@@ -261,6 +264,31 @@ namespace BeamBeat.Spike
                 cs.Dispatch(kBlur, (AtlasW + 7) / 8, (AtlasH + 7) / 8, 1);
                 frame++;
             }
+        }
+
+        /// <summary>
+        /// Подвижный примитив (герой, рукоять, пламя) переехал: координаты стенда (правая система, как у веба).
+        /// Свет начинает сходиться заново.
+        /// </summary>
+        public void MoveDynamic(int index, Vector3 c, Vector3 ax, Vector3 ay)
+        {
+            int i = staticCount + index;
+            if (packed == null || i >= packed.Length) return;
+            PrimGpu p = packed[i];
+            p.c = new Vector4(c.x, c.y, c.z, p.c.w);
+            p.ax = new Vector4(ax.x, ax.y, ax.z, p.ax.w);
+            p.ay = new Vector4(ay.x, ay.y, ay.z, p.ay.w);
+            packed[i] = p;
+            prims.SetData(packed, i, i, 1);
+            still = 0;
+        }
+
+        /// <summary>источник переехал (координаты стенда): свет начинает сходиться заново</summary>
+        public void MoveLight(int index, Vector3 pos)
+        {
+            if (index >= lights.Length) return;
+            lights[index].pos = new[] { pos.x, pos.y, pos.z };
+            still = 0;
         }
 
         public void Dispose()

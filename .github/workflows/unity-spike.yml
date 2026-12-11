@@ -1,5 +1,6 @@
-# Сборка Unity-половины спайка (каталог unity/): APK для Android и приложение для macOS. Редактора Unity локально нет,
-# поэтому собирает GameCI. Нужны секреты репозитория UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD.
+# Сборка Unity-проекта (каталог unity/): APK зала (по умолчанию), APK и приложение для macOS стенда замеров.
+# Редактора Unity локально нет, поэтому собирает GameCI. Нужны секреты UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD.
+# На push собирается только зал; стенд замеров — вручную (Run workflow → target: spike или all).
 name: Unity-спайк
 
 on:
@@ -9,6 +10,13 @@ on:
       - 'unity/**'
       - '.github/workflows/unity-spike.yml'
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Что собрать: hall, spike (APK и macOS стенда замеров) или all'
+        required: true
+        default: hall
+        type: choice
+        options: [hall, spike, all]
 
 permissions:
   contents: read
@@ -18,8 +26,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  hall:
+    name: APK зала
+    if: github.event_name == 'push' || inputs.target == 'hall' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HAS_LICENSE: ${{ secrets.UNITY_LICENSE != '' && secrets.UNITY_EMAIL != '' && secrets.UNITY_PASSWORD != '' }}
+    steps:
+      - name: Проверка секретов
+        run: |
+          if [ "$HAS_LICENSE" != "true" ]; then
+            echo "::error::Нет секретов UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD. Сборка не запускается, чтобы не тратить попытки активации."
+            exit 1
+          fi
+
+      # образ редактора с Android весит около 9 ГБ, на стандартной машине без очистки не хватает диска
+      - name: Освободить диск
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Сборка APK зала
+        uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00 # v4.8.2
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: unity
+          targetPlatform: Android
+          unityVersion: 6000.3.28f1
+          buildMethod: BeamBeat.Spike.EditorTools.SpikeBuild.HallAndroid
+          buildName: Hall
+          androidExportType: androidPackage
+          versioning: None
+          allowDirtyBuild: true
+
+      - name: Размер сборки
+        if: always()
+        run: |
+          ls -la build/Android 2>/dev/null || echo "каталога build/Android нет"
+          find build -name '*.apk' -exec du -h {} \; 2>/dev/null || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: beambeat-hall-apk
+          path: build/Android/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
   android:
-    name: APK для Android
+    name: APK стенда замеров
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'spike' || inputs.target == 'all')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -79,6 +148,7 @@ jobs:
 
   mac:
     name: Приложение для macOS
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'spike' || inputs.target == 'all')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

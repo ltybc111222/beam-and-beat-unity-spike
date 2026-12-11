@@ -24,12 +24,23 @@ namespace BeamBeat.Spike.EditorTools
         private const string SettingsDir = "Assets/Settings";
         private const string ResourcesDir = "Assets/Resources/Spike";
         private const string ScenePath = "Assets/Spike.unity";
+        private const string HallScenePath = "Assets/Hall.unity";
+        private static readonly string[] OwnShaders = { "BeamBeat/Concrete", "BeamBeat/Water" };
         private const string UrpPackage = "Packages/com.unity.render-pipelines.universal";
         private const string PhotonsPath = ResourcesDir + "/Photons.compute";
 
         public static void Android()
         {
-            Build(BuildTarget.Android, BuildTargetGroup.Android, "build/Android/Android.apk", ".apk", ConfigureAndroid);
+            Build(BuildTarget.Android, BuildTargetGroup.Android, "build/Android/Android.apk", ".apk", ConfigureAndroid, ScenePath, typeof(SpikeScene), 4);
+        }
+
+        /// <summary>
+        /// Зал (HallScene) отдельным приложением org.beambeat.hall: горизонтальный экран, управление с экрана.
+        ///   -executeMethod BeamBeat.Spike.EditorTools.SpikeBuild.HallAndroid -customBuildPath build/Android/Hall.apk
+        /// </summary>
+        public static void HallAndroid()
+        {
+            Build(BuildTarget.Android, BuildTargetGroup.Android, "build/Android/Hall.apk", ".apk", ConfigureHallAndroid, HallScenePath, typeof(HallScene), 8);
         }
 
         /// <summary>
@@ -38,10 +49,12 @@ namespace BeamBeat.Spike.EditorTools
         /// </summary>
         public static void Mac()
         {
-            Build(BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "build/StandaloneOSX/StandaloneOSX.app", ".app", ConfigureMac);
+            Build(BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "build/StandaloneOSX/StandaloneOSX.app", ".app", ConfigureMac, ScenePath, typeof(SpikeScene), 4);
         }
 
-        private static void Build(BuildTarget target, BuildTargetGroup group, string fallbackPath, string extension, Action configurePlayer)
+        /// <param name="lightsPerObject">предел источников на объект: в зале их пять, в комнате замеров — два</param>
+        private static void Build(BuildTarget target, BuildTargetGroup group, string fallbackPath, string extension, Action configurePlayer,
+            string scenePath, Type sceneComponent, int lightsPerObject)
         {
             try
             {
@@ -49,10 +62,11 @@ namespace BeamBeat.Spike.EditorTools
                 Directory.CreateDirectory(ResourcesDir);
                 AssetDatabase.Refresh();
 
-                ConfigurePipeline();
+                ConfigurePipeline(lightsPerObject);
                 CreateMaterials();
                 CheckComputeShader("перед сборкой");
-                CreateScene();
+                CheckShaders("перед сборкой");
+                CreateScene(scenePath, sceneComponent);
                 ConfigureCommon();
                 configurePlayer();
                 AssetDatabase.SaveAssets();
@@ -63,7 +77,7 @@ namespace BeamBeat.Spike.EditorTools
 
                 var options = new BuildPlayerOptions
                 {
-                    scenes = new[] { ScenePath },
+                    scenes = new[] { scenePath },
                     locationPathName = output,
                     target = target,
                     targetGroup = group,
@@ -73,7 +87,7 @@ namespace BeamBeat.Spike.EditorTools
                 BuildSummary s = report.summary;
                 Debug.Log($"BEAMBEAT BUILD {s.result}: {s.outputPath}, {s.totalSize / (1024 * 1024)} МБ, {s.totalTime.TotalSeconds:F0} с, ошибок {s.totalErrors}");
                 // ошибки перевода шейдера под графический API цели появляются только при сборке
-                bool shaderOk = CheckComputeShader("после сборки");
+                bool shaderOk = CheckComputeShader("после сборки") & CheckShaders("после сборки");
                 if (s.result != BuildResult.Succeeded || !shaderOk) EditorApplication.Exit(1);
             }
             catch (Exception e)
@@ -106,6 +120,34 @@ namespace BeamBeat.Spike.EditorTools
             return ok;
         }
 
+        /// <summary>
+        /// Свои шейдеры (бетон, вода) с ошибкой собираются молча и на устройстве рисуются розовым: проверяем сами.
+        /// </summary>
+        private static bool CheckShaders(string stage)
+        {
+            bool ok = true;
+            foreach (string name in OwnShaders)
+            {
+                Shader shader = Shader.Find(name);
+                if (shader == null)
+                {
+                    Debug.LogError($"BEAMBEAT BUILD шейдер {stage}: нет шейдера {name}");
+                    ok = false;
+                    continue;
+                }
+                ShaderMessage[] messages = ShaderUtil.GetShaderMessages(shader);
+                foreach (ShaderMessage m in messages)
+                {
+                    bool error = m.severity == ShaderCompilerMessageSeverity.Error;
+                    Debug.Log($"BEAMBEAT BUILD шейдер {name} {stage}: {(error ? "ОШИБКА" : "предупреждение")} [{m.platform}] строка {m.line}: {m.message}");
+                    if (error) ok = false;
+                }
+                if (ShaderUtil.ShaderHasError(shader)) ok = false;
+                Debug.Log($"BEAMBEAT BUILD шейдер {name} {stage}: сообщений {messages.Length}, {(ok ? "ошибок нет" : "есть ошибки")}");
+            }
+            return ok;
+        }
+
         private static string Arg(string name)
         {
             string[] a = Environment.GetCommandLineArgs();
@@ -118,7 +160,7 @@ namespace BeamBeat.Spike.EditorTools
 
         // ---- конвейер URP ----
 
-        private static void ConfigurePipeline()
+        private static void ConfigurePipeline(int lightsPerObject)
         {
             var rendererData = ScriptableObject.CreateInstance<UniversalRendererData>();
             AssetDatabase.CreateAsset(rendererData, SettingsDir + "/SpikeRenderer.asset");
@@ -150,14 +192,14 @@ namespace BeamBeat.Spike.EditorTools
             SetInt(so, "m_DefaultRendererIndex", 0);
             SetInt(so, "m_MainLightRenderingMode", 0);            // направленного света в сцене нет
             SetInt(so, "m_AdditionalLightsRenderingMode", 1);     // точечные источники попиксельно
-            SetInt(so, "m_AdditionalLightsPerObjectLimit", 4);
+            SetInt(so, "m_AdditionalLightsPerObjectLimit", lightsPerObject);
             SetBool(so, "m_AdditionalLightShadowsSupported", true);
             SetInt(so, "m_AdditionalLightsShadowmapResolution", 2048); // 2 источника × 6 граней: около 512 на грань, как у веба
             SetBool(so, "m_SoftShadowsSupported", true);
             SetBool(so, "m_SupportsHDR", true);
             SetInt(so, "m_MSAA", 1);
             SetFloat(so, "m_RenderScale", 0.7f);
-            SetFloat(so, "m_ShadowDistance", 40f);
+            SetFloat(so, "m_ShadowDistance", lightsPerObject > 4 ? 60f : 40f);
             SetBool(so, "m_RequireDepthTexture", false);
             SetBool(so, "m_RequireOpaqueTexture", false);
             so.ApplyModifiedPropertiesWithoutUndo();
@@ -214,6 +256,24 @@ namespace BeamBeat.Spike.EditorTools
             MakeTransparent(dust, BlendMode.SrcAlpha, BlendMode.One, 2f);
             dust.SetColor("_BaseColor", Color.white);
             Save(dust);
+
+            // зал: бетон с тоном и рельефом (плита пола и монолит стен) и вода-зеркало. Варианты шейдера попадают
+            // в сборку по этим ассетам, поэтому ключевые слова ставятся здесь, а не при запуске
+            Shader concrete = FindShader("BeamBeat/Concrete");
+            foreach (string kind in new[] { "Slab", "Monolith" })
+            {
+                var m = new Material(concrete) { name = "Concrete" + kind };
+                m.SetFloat("_Smoothness", 0.22f);
+                m.SetFloat("_BumpScale", 1f);
+                m.SetFloat("_Parallax", 40f);
+                m.EnableKeyword("_EMISSION");
+                m.EnableKeyword(kind == "Slab" ? "_TONE_SLAB" : "_TONE_MONOLITH");
+                m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+                m.SetColor("_EmissionColor", Color.white);
+                Save(m);
+            }
+            var water = new Material(FindShader("BeamBeat/Water")) { name = "Water" };
+            Save(water);
         }
 
         private static Shader FindShader(string name)
@@ -246,16 +306,16 @@ namespace BeamBeat.Spike.EditorTools
 
         // ---- сцена и настройки сборки ----
 
-        private static void CreateScene()
+        private static void CreateScene(string path, Type component)
         {
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
-            var go = new GameObject("Spike");
-            go.AddComponent<SpikeScene>();
-            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), ScenePath))
+            var go = new GameObject(component.Name);
+            go.AddComponent(component);
+            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), path))
             {
-                throw new InvalidOperationException("Сцена не сохранилась: " + ScenePath);
+                throw new InvalidOperationException("Сцена не сохранилась: " + path);
             }
-            EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(ScenePath, true) };
+            EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(path, true) };
         }
 
         private static void ConfigureCommon()
@@ -280,6 +340,39 @@ namespace BeamBeat.Spike.EditorTools
             PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan });
             PlayerSettings.defaultInterfaceOrientation = UIOrientation.Portrait;
             EditorUserBuildSettings.buildAppBundle = false;
+        }
+
+        /// <summary>
+        /// Зал: своё приложение рядом со стендом замеров, горизонтальный экран в обе стороны. Ввод — старый
+        /// Input Manager (джойстик и кнопки на IMGUI): проверяем, что он включён.
+        /// </summary>
+        private static void ConfigureHallAndroid()
+        {
+            ConfigureAndroid();
+            PlayerSettings.productName = "BeamBeat Hall";
+            PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "org.beambeat.hall");
+            PlayerSettings.defaultInterfaceOrientation = UIOrientation.AutoRotation;
+            PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+            PlayerSettings.allowedAutorotateToLandscapeRight = true;
+            PlayerSettings.allowedAutorotateToPortrait = false;
+            PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+
+            UnityEngine.Object[] settings = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset");
+            if (settings.Length > 0)
+            {
+                var so = new SerializedObject(settings[0]);
+                SerializedProperty input = so.FindProperty("activeInputHandler");
+                if (input != null)
+                {
+                    Debug.Log("BEAMBEAT BUILD ввод: activeInputHandler = " + input.intValue + " (0 — старый Input Manager)");
+                    if (input.intValue == 1)
+                    {
+                        input.intValue = 0;
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                    }
+                }
+                else Debug.LogWarning("BEAMBEAT BUILD нет поля activeInputHandler");
+            }
         }
 
         private static void ConfigureMac()

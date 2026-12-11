@@ -7,6 +7,7 @@
 /UserSettings/
 /Assets/Settings/
 /Assets/Spike.unity
+/Assets/Hall.unity
 /Assets/Resources/Spike/*.mat
 *.meta
 *.csproj
