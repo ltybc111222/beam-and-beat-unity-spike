@@ -27,20 +27,35 @@ namespace BeamBeat.Spike
         private const float Speed = 1.6f;
         /// <summary>
         /// текселей атласа света на метр: вдвое плотнее «Среднего» у веба. При 8 пятна света в зале 30 м
-        /// получались ватными; фотонов вдвое больше, чтобы шум на тексель не вырос сильнее чем вдвое
+        /// получались ватными. Фотонов столько же, сколько у «Среднего»: в покое карта всё равно копит их 75 кадров,
+        /// а при ходьбе 131072 фотона каждый кадр стоили 60 fps (3cd1ea6: GPU 17–18 мс, 51–57 fps)
         /// </summary>
         private const int PhotonDensity = 16;
-        private const int PhotonCount = 131072;
+        private const int PhotonCount = 65536;
         /// <summary>встроенный слой Water: вода не видит саму себя в отражении</summary>
         private const int WaterLayer = 4;
+        /// <summary>встроенный слой TransparentFX: пыль и столб света, их нет в отражении</summary>
+        private const int FxLayer = 1;
         private const float StatPeriod = 5f;
+        private static readonly int TorchPosId = Shader.PropertyToID("_BB_TorchPos");
+        private static readonly int TorchColorId = Shader.PropertyToID("_BB_TorchColor");
+        private static readonly int SkySlitId = Shader.PropertyToID("_BB_SkySlit");
+        private static readonly int SkyDirId = Shader.PropertyToID("_BB_SkyDir");
+        private static readonly int SkyColorId = Shader.PropertyToID("_BB_SkyColor");
         private static readonly float[] HeroFracs = { 6f, 7f, 8f };
         private static readonly float[] CamHeights = { 1.6f, 2.2f, 3.0f };
         /// <summary>доля родного разрешения; ниже 1 кадр растягивает FSR 1.0 с повышением резкости</summary>
         private static readonly float[] Scales = { 0.7f, 0.85f, 1f };
 
         private readonly List<Renderer> ceiling = new List<Renderer>();
-        private readonly List<Material> concrete = new List<Material>();
+        /// <summary>бетонные материалы коробок и их класс: кнопка «Рельеф» ставит силу по умолчанию класса или 0</summary>
+        private readonly List<KeyValuePair<Material, string>> concrete = new List<KeyValuePair<Material, string>>();
+        /// <summary>колонны для замера цены камня: рендер, материал камня, материал монолита</summary>
+        private readonly List<(MeshRenderer r, Material stone, Material mono)> columns = new List<(MeshRenderer, Material, Material)>();
+        /// <summary>0 — полированный камень, 1 — монолит, 2 — камень с гладкостью 0,3 (кнопка «Колонны»)</summary>
+        private int columnMode;
+        private float stoneSmoothness;
+        private static readonly string[] ColumnModes = { "камень", "монолит", "матовый" };
         private readonly FrameTiming[] timings = new FrameTiming[1];
 
         private SpikeData data;
@@ -48,20 +63,37 @@ namespace BeamBeat.Spike
         private Camera mainCamera;
         private HallCamera cams;
         private PlanarReflection reflection;
+        /// <summary>пыль у факела (едет за героем) и в столбе под щелью потолка</summary>
+        private HallDust dust;
+        private HallDust shaftDust;
+        private Renderer shaft;
+        private ReflectionProbe probe;
+        private bool probeAfterSettle;
+        private bool dustOn = true;
         private Transform hero;
         private Transform flame;
         private CharacterController body;
+        private HeroRig rig;
+        /// <summary>куда герой хочет смотреть (стик); сам поворачивается к этому плавно</summary>
+        private float yawGoal;
+        private Vector3 lastPos;
         private Light torch;
         private float torchBase;
+        private SkylightData skySlit;
         private Vector3 torchOffset = new Vector3(-0.25f, 1.38f, 0.34f);
         /// <summary>поворот героя как у веба: смотрит в (sin yaw, 0, cos yaw) в системе стенда</summary>
         private float yaw;
         private bool moved = true;
+        /// <summary>герой шёл в этом кадре: свет тогда считается через кадр</summary>
+        private bool walking;
+        private int walkFrames;
+        private int frameIndex;
 
         private int heroFrac = 1;
         private int camHeight = 1;
         private int scale = 1;
-        private bool relief = true;
+        /// <summary>рельеф бетона: 0 запечённый, 1 процедурный, 2 нет</summary>
+        private bool reliefOn = true;
         private float ceilingAt = -1f;
         private bool ceilingShown = true;
 
@@ -136,6 +168,11 @@ namespace BeamBeat.Spike
         {
             RenderSettings.ambientMode = AmbientMode.Flat;
             RenderSettings.ambientLight = Color.black;
+            // в закрытом зале неба нет: штатное отражение неба давало гладкому (лужи, мокрое) бело-голубую заливку.
+            // Отражения — только планарное воды (и луж через _BB_PlanarRefl)
+            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+            RenderSettings.customReflectionTexture = null;
+            RenderSettings.reflectionIntensity = 0f;
 
             var camGo = new GameObject("Camera") { tag = "MainCamera" };
             mainCamera = camGo.AddComponent<Camera>();
@@ -158,18 +195,27 @@ namespace BeamBeat.Spike
                 RenderSettings.ambientLight = new Color(0.02f, 0.02f, 0.022f);
             }
 
+            // без щели и факела пыль и вода не светятся: глобальные значения по умолчанию
+            Shader.SetGlobalVector(SkyDirId, new Vector4(0f, -1f, 0f, -100f));
+            Shader.SetGlobalVector(SkyColorId, Vector4.zero);
+            Shader.SetGlobalVector(TorchColorId, Vector4.zero);
+
             BuildPrims();
             BuildLights();
             BuildHero();
             Material water = BuildWater();
+            BuildDust();
             BuildPost();
+            BuildProbe();
 
             // зал по оси x = 0, от дальнего конца до ближней стены; в плане видно весь зал без тамбура
-            cams = new HallCamera(mainCamera, 0f, new Vector3(0f, 0f, 0f), 32f, 13.5f);
+            // пилоны стоят на x = ±3,6 (полуширина 0,6): камера держится в центральном нефе, |x| ≤ 2,4
+            cams = new HallCamera(mainCamera, 0f, new Vector3(0f, 0f, 0f), 32f, 13.5f, 2.4f);
             if (water != null)
             {
                 reflection = gameObject.AddComponent<PlanarReflection>();
-                reflection.Init(mainCamera, data.pool.level, 0.5f, ~(1 << WaterLayer), water);
+                // пыль и столб в отражение не идут: это вторая отрисовка ~100 тыс. вершин за кадр
+                reflection.Init(mainCamera, data.pool.level, 0.5f, ~((1 << WaterLayer) | (1 << FxLayer)), water);
             }
 
             if (data.start != null) Place(data.start.x, data.start.z, data.start.yaw);
@@ -183,8 +229,6 @@ namespace BeamBeat.Spike
             Material litPhoton = Mat("LitPhoton");
             Material emissive = Mat("Emissive");
             Material glass = Mat("Transparent");
-            Material slab = Mat("ConcreteSlab");
-            Material monolith = Mat("ConcreteMonolith");
 
             for (int pi = 0; pi < data.prims.Length; pi++)
             {
@@ -202,14 +246,17 @@ namespace BeamBeat.Spike
                 bool isEmissive = sky || p.mat == 1 || (p.mat == 4 && data.lit);
                 bool isGlass = p.mat == 3;
                 bool isConcrete = !isEmissive && !isGlass && p.mat == 0 && (p.surface == 5 || p.surface == 6);
+                string cls = isConcrete ? ClassOf(p, name) : null;
+                Weathering weather = isConcrete ? WeatherOf(cls) : default;
                 bool atlas = photons != null && !isEmissive && !isGlass;
-                Material src = isEmissive ? emissive : isGlass ? glass : isConcrete ? (p.surface == 5 ? slab : monolith) : atlas ? litPhoton : lit;
+                Material src = isEmissive ? emissive : isGlass ? glass : cls != null ? SurfaceMaterials.Load(cls) : atlas ? litPhoton : lit;
                 if (src == null) continue;
 
                 GameObject go = atlas ? SpikeMesh.AtlasBox(name, pi, p, src, photons) : SpikeMesh.Box(name, p, src);
                 MeshRenderer r = go.GetComponent<MeshRenderer>();
                 Material m = r.material;
-                m.SetColor("_BaseColor", Linear(C(p.alb, isGlass ? 0.25f : 1f)));
+                // у классов материала цвет свой, у остального — из данных
+                if (cls == null) m.SetColor("_BaseColor", Linear(C(p.alb, isGlass ? 0.25f : 1f)));
                 if (atlas)
                 {
                     m.SetTexture("_EmissionMap", photons.LightTex);
@@ -224,10 +271,51 @@ namespace BeamBeat.Spike
                     m.SetFloat("_Metallic", 1f);
                     m.SetFloat("_Smoothness", 0.95f);
                 }
-                if (isConcrete) concrete.Add(m);
+                if (cls != null && SurfaceMaterials.IsConcrete(cls))
+                {
+                    SurfaceMaterials.Apply(m, weather);
+                    concrete.Add(new KeyValuePair<Material, string>(m, cls));
+                }
+                if (cls == SurfaceMaterials.PolishedStone && !p.shell && p.h[1] >= 3f)
+                {
+                    var mono = new Material(SurfaceMaterials.Load(SurfaceMaterials.Pylon));
+                    if (atlas)
+                    {
+                        mono.SetTexture("_EmissionMap", photons.LightTex);
+                        mono.SetColor("_EmissionColor", Color.white);
+                        mono.EnableKeyword("_EMISSION");
+                    }
+                    SurfaceMaterials.Apply(mono, WeatherOf(SurfaceMaterials.Pylon));
+                    columns.Add((r, m, mono));
+                    stoneSmoothness = m.GetFloat("_Smoothness");
+                }
                 r.shadowCastingMode = !p.shell && !isEmissive ? ShadowCastingMode.On : ShadowCastingMode.Off;
                 if (p.ceiling) ceiling.Add(r);
                 if (blocks) go.AddComponent<BoxCollider>();
+            }
+        }
+
+        /// <summary>
+        /// Класс материала коробки зала по её роли: пол, стены и потолок опалубки, пилоны колоннады — монолит,
+        /// пара колонн у кристалла, борта бассейна и постамент — полированный камень
+        /// </summary>
+        private static string ClassOf(PrimData p, string name)
+        {
+            if (p.surface == 5 || name == "floor") return SurfaceMaterials.Floor;
+            if (p.shell) return SurfaceMaterials.Formwork;
+            // решение пользователя: все колонны — полированный камень, как и постамент и борта бассейна
+            return SurfaceMaterials.PolishedStone;
+        }
+
+        /// <summary>выветривание зала: вода посередине, поэтому у пилонов мокрый низ выше, на полу лужи</summary>
+        private static Weathering WeatherOf(string cls)
+        {
+            switch (cls)
+            {
+                case SurfaceMaterials.Floor: return new Weathering(0f, 0f, 0.3f);
+                case SurfaceMaterials.Formwork: return new Weathering(0.35f, 0.15f, 0f);
+                case SurfaceMaterials.Pylon: return new Weathering(0.55f, 0.25f, 0f);
+                default: return default;
             }
         }
 
@@ -272,6 +360,13 @@ namespace BeamBeat.Spike
                 spot.shadows = LightShadows.Soft;
                 spot.shadowBias = 0.05f;
                 spot.shadowNormalBias = 0.4f;
+
+                // столб пыли под щелью: тот же прямоугольник и то же направление, цвет линейный
+                Vector3 dir = SpikeMesh.P(s.dir).normalized;
+                Shader.SetGlobalVector(SkySlitId, new Vector4(s.minX, s.maxX, -s.maxZ, -s.minZ));
+                Shader.SetGlobalVector(SkyDirId, new Vector4(dir.x, dir.y, dir.z, s.y));
+                Shader.SetGlobalVector(SkyColorId, new Vector4(s.color[0], s.color[1], s.color[2], 0f));
+                skySlit = s;
             }
 
             if (data.accents == null) return;
@@ -326,17 +421,9 @@ namespace BeamBeat.Spike
             body.skinWidth = 0.02f;
             body.minMoveDistance = 0f;
 
-            // герой пока эллипсоид приглушённого цвета, как прокси у веба; модель — отдельная задача
-            GameObject shape = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            shape.name = "Body";
-            Destroy(shape.GetComponent<Collider>());
-            shape.transform.SetParent(hero, false);
-            shape.transform.localPosition = new Vector3(0f, 0.85f, 0f);
-            shape.transform.localScale = new Vector3(0.4f, 1.7f, 0.32f);
-            MeshRenderer r = shape.GetComponent<MeshRenderer>();
-            r.sharedMaterial = Mat("Lit");
-            r.material.SetColor("_BaseColor", Linear(new Color(0.3f, 0.24f, 0.19f)));
-            r.shadowCastingMode = ShadowCastingMode.On;
+            // герой на скелете Mixamo: манекен из примитивов Java-версии, клипы Mixamo через Humanoid
+            // модель со скином (Resources/Hero, не в git), без неё — манекен из примитивов на скелете Mixamo
+            rig = HeroRig.BuildFromModel(hero, HeroRig.HeroHeight, 0f, Mat("Lit")) ?? HeroRig.Build(hero, Mat("Lit"));
 
             GameObject f = GameObject.CreatePrimitive(PrimitiveType.Sphere);
             f.name = "Flame";
@@ -348,6 +435,62 @@ namespace BeamBeat.Spike
             fr.material.SetColor("_BaseColor", new Color(1f, 0.62f, 0.25f));
             fr.material.SetColor("_EmissionColor", new Color(1f, 0.62f, 0.25f) * 3f);
             fr.shadowCastingMode = ShadowCastingMode.Off;
+        }
+
+        /// <summary>
+        /// Пыль как у веба («Среднее»: 16384 частицы): объём 9×3,6×9 м за героем светится у факела, второй стоит
+        /// в столбе под щелью от пола до потолка. Яркость подобрана по снимкам с телефона.
+        /// </summary>
+        private void BuildDust()
+        {
+            Material src = Mat("Dust");
+            if (src == null) return;
+            dust = HallDust.Create("DustTorch", src, 16384, 11, new Vector3(0f, 1.9f, 0f), new Vector3(9f, 3.6f, 9f), 0.5f, 0f);
+            if (skySlit == null) return;
+            // столб наклонён по направлению света: внизу сдвинут к торцу
+            Vector3 dir = SpikeMesh.P(skySlit.dir).normalized;
+            float h = skySlit.y - 0.2f;
+            float shift = h / Mathf.Max(-dir.y, 0.05f);
+            Vector3 top = new Vector3((skySlit.minX + skySlit.maxX) * 0.5f, skySlit.y, -(skySlit.minZ + skySlit.maxZ) * 0.5f);
+            Vector3 bottom = top + dir * shift;
+            Vector3 c = (top + bottom) * 0.5f;
+            var size = new Vector3(skySlit.maxX - skySlit.minX + Mathf.Abs(bottom.x - top.x) + 0.8f, h,
+                skySlit.maxZ - skySlit.minZ + Mathf.Abs(bottom.z - top.z) + 0.8f);
+            shaftDust = HallDust.Create("DustShaft", src, 12288, 23, c, size, 0.5f, 0.8f);
+
+            // сам столб: без него пылинки в луче выглядят случайными искрами
+            float wallZ = top.z + 50f;
+            foreach (PrimData p in data.prims)
+            {
+                if (p.name == "wall_back") wallZ = -p.c[2] - p.h[2] - 0.05f;
+            }
+            shaft = LightShaft.Create(Mat("Shaft"), new Vector4(skySlit.minX, skySlit.maxX, -skySlit.maxZ, -skySlit.minZ),
+                skySlit.y, dir, 0.05f, wallZ, 0.06f);
+            if (shaft != null) shaft.gameObject.layer = FxLayer;
+        }
+
+        /// <summary>
+        /// Проба отражений зала: снимается скриптом, когда сцена построена и свет фотонов сошёлся. Без неё гладкому
+        /// (полированный камень, лужи, мокрое) нечего отражать, кроме бликов: неба в зале нет
+        /// </summary>
+        private void BuildProbe()
+        {
+            var go = new GameObject("HallProbe");
+            go.transform.position = new Vector3(0f, 3f, 0f);
+            probe = go.AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Realtime;
+            probe.refreshMode = ReflectionProbeRefreshMode.ViaScripting;
+            probe.timeSlicingMode = ReflectionProbeTimeSlicingMode.AllFacesAtOnce;
+            probe.size = new Vector3(12.5f, 16f, 32f);
+            probe.center = new Vector3(0f, 4f, 0f);
+            probe.resolution = 128;
+            probe.hdr = true;
+            probe.boxProjection = true;
+            probe.clearFlags = ReflectionProbeClearFlags.SolidColor;
+            probe.backgroundColor = Color.black;
+            probe.cullingMask = ~((1 << WaterLayer) | (1 << FxLayer));
+            probe.RenderProbe();
+            probeAfterSettle = true;
         }
 
         private Material BuildWater()
@@ -395,7 +538,8 @@ namespace BeamBeat.Spike
             body.enabled = false;
             hero.position = new Vector3(x, 0.02f, -z);
             body.enabled = true;
-            yaw = yawRad;
+            yaw = yawGoal = yawRad;
+            lastPos = hero.position;
             moved = true;
             SyncHero();
         }
@@ -481,7 +625,9 @@ namespace BeamBeat.Spike
             Vector3 dir = right * stick.x + f * stick.y;
             body.Move(dir * (Speed * dt));
             Vector3 web = SpikeMesh.Flip(dir);
-            yaw = Mathf.Atan2(web.x, web.z);
+            yawGoal = Mathf.Atan2(web.x, web.z);
+            // разворот не мгновенный: ~540°/с, как у персонажей от третьего лица
+            yaw += Mathf.Clamp(Mathf.DeltaAngle(yaw * Mathf.Rad2Deg, yawGoal * Mathf.Rad2Deg) * Mathf.Deg2Rad, -9.4f * dt, 9.4f * dt);
             moved = true;
         }
 
@@ -493,6 +639,12 @@ namespace BeamBeat.Spike
             float dt = Mathf.Min(Time.deltaTime, 0.05f);
 
             Walk(Stick(), dt);
+            Vector3 p = hero.position;
+            float speed = dt > 0f ? new Vector2(p.x - lastPos.x, p.z - lastPos.z).magnitude / dt : 0f;
+            lastPos = p;
+            rig?.Tick(speed, dt);
+            walking = moved;
+            if (walking) walkFrames++;
             if (moved)
             {
                 SyncHero();
@@ -512,8 +664,27 @@ namespace BeamBeat.Spike
                 float t = Time.time;
                 torch.intensity = torchBase * (0.92f + 0.05f * Mathf.Sin(t * 11f) + 0.03f * Mathf.Sin(t * 23.7f));
             }
-            if (photons != null) photons.Run(1);
+            // при ходьбе карта света пересчитывается через кадр: глаз этого не видит (накопление и так тянет
+            // свет за факелом с запаздыванием), а GPU экономит половину цены фотонов
+            SetLightGlobals();
+            dust?.Follow(hero.position);
+            if (probeAfterSettle && photons != null && photons.Settled)
+            {
+                // проба снималась до того, как свет фотонов сошёлся: переснять один раз
+                probeAfterSettle = false;
+                probe?.RenderProbe();
+            }
+            frameIndex++;
+            if (photons != null && (!walking || (frameIndex & 1) == 0)) photons.Run(1);
             Stats();
+        }
+
+        private void SetLightGlobals()
+        {
+            if (torch == null) return;
+            Shader.SetGlobalVector(TorchPosId, torch.transform.position);
+            Color c = torch.color.linear * torch.intensity;
+            Shader.SetGlobalVector(TorchColorId, new Vector4(c.r, c.g, c.b, 0f));
         }
 
         private void TogglePlan()
@@ -546,10 +717,12 @@ namespace BeamBeat.Spike
             if (Time.realtimeSinceStartup % StatPeriod < statT)
             {
                 Debug.Log(string.Format(CultureInfo.InvariantCulture,
-                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6},\"scale\":{7},\"lightSettled\":{8}}}",
+                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6},\"scale\":{7},\"lightSettled\":{8},\"walkFrames\":{9},\"dust\":{10},\"denoise\":{11},\"columns\":\"{12}\"}}",
                     fps, gpu, cams.Plan ? "true" : "false", HeroFracs[heroFrac], CamHeights[camHeight],
-                    relief ? "true" : "false", reflection != null && reflection.On ? "true" : "false", Scales[scale],
-                    photons != null && photons.Settled ? "true" : "false"));
+                    reliefOn ? "true" : "false", reflection != null && reflection.On ? "true" : "false", Scales[scale],
+                    photons != null && photons.Settled ? "true" : "false", walkFrames, dust != null && dustOn ? "true" : "false",
+                    photons != null && photons.Denoise ? "true" : "false", ColumnModes[columnMode]));
+                walkFrames = 0;
             }
             statT = 0f;
             frames = 0;
@@ -603,15 +776,38 @@ namespace BeamBeat.Spike
                 cams.Height = CamHeights[camHeight];
             }
             y += step;
-            if (GUI.Button(new Rect(x, y, w, h), relief ? "Рельеф: да" : "Рельеф: нет", button))
+            if (GUI.Button(new Rect(x, y, w, h), reliefOn ? "Рельеф: да" : "Рельеф: нет", button))
             {
-                relief = !relief;
-                foreach (Material m in concrete) m.SetFloat("_BumpScale", relief ? 1f : 0f);
+                reliefOn = !reliefOn;
+                foreach (KeyValuePair<Material, string> c in concrete) SurfaceMaterials.SetRelief(c.Key, c.Value, reliefOn);
             }
             y += step;
             if (reflection != null && GUI.Button(new Rect(x, y, w, h), reflection.On ? "Отражение: да" : "Отражение: нет", button))
             {
                 reflection.On = !reflection.On;
+            }
+            y += step;
+            if (dust != null && GUI.Button(new Rect(x, y, w, h), dustOn ? "Пыль: да" : "Пыль: нет", button))
+            {
+                dustOn = !dustOn;
+                dust.On = dustOn;
+                if (shaftDust != null) shaftDust.On = dustOn;
+                if (shaft != null) shaft.enabled = dustOn;
+            }
+            y += step;
+            if (columns.Count > 0 && GUI.Button(new Rect(x, y, w, h), "Колонны: " + ColumnModes[columnMode], button))
+            {
+                columnMode = (columnMode + 1) % ColumnModes.Length;
+                foreach ((MeshRenderer r, Material stone, Material mono) c in columns)
+                {
+                    c.stone.SetFloat("_Smoothness", columnMode == 2 ? 0.3f : stoneSmoothness);
+                    c.r.sharedMaterial = columnMode == 1 ? c.mono : c.stone;
+                }
+            }
+            y += step;
+            if (photons != null && GUI.Button(new Rect(x, y, w, h), photons.Denoise ? "Шумодав: да" : "Шумодав: нет", button))
+            {
+                photons.Denoise = !photons.Denoise;
             }
             y += step;
             if (GUI.Button(new Rect(x, y, w, h), "Разрешение " + Mathf.RoundToInt(Scales[scale] * 100f) + " %", button))
@@ -635,6 +831,7 @@ namespace BeamBeat.Spike
         private void OnDestroy()
         {
             photons?.Dispose();
+            rig?.Dispose();
         }
     }
 }

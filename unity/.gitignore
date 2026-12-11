@@ -8,6 +8,7 @@
 /Assets/Settings/
 /Assets/Spike.unity
 /Assets/Hall.unity
+/Assets/Slice.unity
 /Assets/Resources/Spike/*.mat
 *.meta
 *.csproj
@@ -15,3 +16,7 @@
 *.apk
 *.aab
 *.keystore
+/Assets/Resources/Mixamo/
+/Assets/Resources/Spike/*.asset
+/Scans/
+/Assets/Resources/Hero/

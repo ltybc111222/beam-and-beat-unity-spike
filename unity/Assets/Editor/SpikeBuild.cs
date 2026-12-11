@@ -25,7 +25,7 @@ namespace BeamBeat.Spike.EditorTools
         private const string ResourcesDir = "Assets/Resources/Spike";
         private const string ScenePath = "Assets/Spike.unity";
         private const string HallScenePath = "Assets/Hall.unity";
-        private static readonly string[] OwnShaders = { "BeamBeat/Concrete", "BeamBeat/Water" };
+        private static readonly string[] OwnShaders = { "BeamBeat/Concrete", "BeamBeat/Water", "BeamBeat/Dust", "BeamBeat/Shaft" };
         private const string UrpPackage = "Packages/com.unity.render-pipelines.universal";
         private const string PhotonsPath = ResourcesDir + "/Photons.compute";
 
@@ -40,7 +40,33 @@ namespace BeamBeat.Spike.EditorTools
         /// </summary>
         public static void HallAndroid()
         {
-            Build(BuildTarget.Android, BuildTargetGroup.Android, "build/Android/Hall.apk", ".apk", ConfigureHallAndroid, HallScenePath, typeof(HallScene), 8);
+            BuildAndroidScene(HallScenePath, typeof(HallScene), "org.beambeat.hall", "BeamBeat Hall", 8, "build/Android/Hall.apk");
+        }
+
+#if UNITY_IOS
+        // iOS-код компилируется только при цели iOS (-buildTarget iOS): опечатка в API iOS не ломает сборки Android
+        /// <summary>
+        /// Зал под iPad/iPhone: Xcode-проект без подписи (подписывает Sideloadly или Xcode уже на Mac).
+        ///   -executeMethod BeamBeat.Spike.EditorTools.SpikeBuild.HallIOS -customBuildPath build/iOS/Hall
+        /// Xcode-проект — каталог, поэтому у пути нет расширения. Собирается и на Linux (GameCI), .ipa делает xcodebuild.
+        /// </summary>
+        public static void HallIOS()
+        {
+            Build(BuildTarget.iOS, BuildTargetGroup.iOS, "build/iOS/Hall", "",
+                () => ConfigureLandscapeIOS("org.beambeat.hall", "BeamBeat Hall"), HallScenePath, typeof(HallScene), 8);
+        }
+#endif
+
+        /// <summary>
+        /// Общая точка входа для горизонтальных APK со своей сценой (зал, вертикальный срез): тот же конвейер URP,
+        /// материалы, проверка своих шейдеров, горизонталь в обе стороны, старый Input Manager.
+        /// sceneComponent — MonoBehaviour, который собирает сцену при запуске; сцена-ассет scenePath создаётся заново
+        /// (её место в .gitignore). Путь сборки — аргумент -customBuildPath, иначе fallbackApk.
+        /// </summary>
+        public static void BuildAndroidScene(string scenePath, Type sceneComponent, string appId, string productName, int lightsPerObject, string fallbackApk)
+        {
+            Build(BuildTarget.Android, BuildTargetGroup.Android, fallbackApk, ".apk",
+                () => ConfigureLandscapeAndroid(appId, productName), scenePath, sceneComponent, lightsPerObject);
         }
 
         /// <summary>
@@ -257,23 +283,77 @@ namespace BeamBeat.Spike.EditorTools
             dust.SetColor("_BaseColor", Color.white);
             Save(dust);
 
-            // зал: бетон с тоном и рельефом (плита пола и монолит стен) и вода-зеркало. Варианты шейдера попадают
-            // в сборку по этим ассетам, поэтому ключевые слова ставятся здесь, а не при запуске
+            // уровни: классы материалов с постоянными именами (SurfaceMaterials). Варианты шейдера попадают в сборку
+            // по этим ассетам, поэтому ключевые слова ставятся здесь, а не при запуске
             Shader concrete = FindShader("BeamBeat/Concrete");
-            foreach (string kind in new[] { "Slab", "Monolith" })
-            {
-                var m = new Material(concrete) { name = "Concrete" + kind };
-                m.SetFloat("_Smoothness", 0.22f);
-                m.SetFloat("_BumpScale", 1f);
-                m.SetFloat("_Parallax", 40f);
-                m.EnableKeyword("_EMISSION");
-                m.EnableKeyword(kind == "Slab" ? "_TONE_SLAB" : "_TONE_MONOLITH");
-                m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
-                m.SetColor("_EmissionColor", Color.white);
-                Save(m);
-            }
+            // мелкая фактура: фотоскан класса из unity/Scans (ScanPack), без него — процедурная плитка 6 × 6 м
+            // (ConcreteBake): пол — своя, стены — общая; у пилонов та же плитка вдвое плотнее
+            Texture2D slabRelief = ConcreteBake.Bake(ResourcesDir + "/ConcreteSlabRelief.asset", false, 1024);
+            Texture2D wallRelief = ConcreteBake.Bake(ResourcesDir + "/ConcreteMonolithRelief.asset", true, 1024);
+            ConcreteClass(concrete, SurfaceMaterials.Floor, "_CLASS_FLOOR", new Color(0.34f, 0.32f, 0.29f), 0.32f, slabRelief, 6f);
+            ConcreteClass(concrete, SurfaceMaterials.Formwork, "_CLASS_FORMWORK", new Color(0.5f, 0.46f, 0.4f), 0.2f, wallRelief, 6f);
+            ConcreteClass(concrete, SurfaceMaterials.Pylon, "_CLASS_PYLON", new Color(0.4f, 0.38f, 0.35f), 0.3f, wallRelief, 3f);
+            ConcreteClass(concrete, SurfaceMaterials.PolishedStone, "_CLASS_STONE", new Color(0.13f, 0.105f, 0.08f), 0.76f, wallRelief, 3f);
+            ConcreteClass(concrete, SurfaceMaterials.SmoothConcrete, "_CLASS_SMOOTH", new Color(0.62f, 0.6f, 0.56f), 0.38f, wallRelief, 6f);
+
+            LitClass(lit, SurfaceMaterials.Plinth, new Color(0.035f, 0.035f, 0.04f), 0f, 0.82f);
+            LitClass(lit, SurfaceMaterials.DarkMetal, new Color(0.05f, 0.05f, 0.055f), 1f, 0.45f);
+            LitClass(lit, SurfaceMaterials.Brass, new Color(0.72f, 0.48f, 0.2f), 1f, 0.62f);
+            GlassClass(lit, SurfaceMaterials.GlassAmber, new Color(1f, 0.55f, 0.12f));
+            GlassClass(lit, SurfaceMaterials.GlassBlue, new Color(0.15f, 0.35f, 0.95f));
+
             var water = new Material(FindShader("BeamBeat/Water")) { name = "Water" };
             Save(water);
+            var hallDust = new Material(FindShader("BeamBeat/Dust")) { name = "Dust" };
+            Save(hallDust);
+            Save(new Material(FindShader("BeamBeat/Shaft")) { name = "Shaft" });
+        }
+
+        /// <summary>бетонный класс; цвет линейный (как в данных уровня), в материал идёт его sRGB</summary>
+        private static void ConcreteClass(Shader shader, string name, string keyword, Color linear, float smoothness,
+            Texture2D procedural, float proceduralTile)
+        {
+            Texture2D scan = ScanPack.TryPack(name, ResourcesDir + "/" + name + "Scan.asset", 1024, out float scanTile);
+            Texture2D relief = scan != null ? scan : procedural;
+            var m = new Material(shader) { name = name };
+            m.SetFloat("_Parallax", scan != null ? scanTile : proceduralTile);
+            m.EnableKeyword(keyword);
+            m.SetColor("_BaseColor", linear.gamma);
+            m.SetFloat("_Smoothness", smoothness);
+            m.SetFloat("_BumpScale", SurfaceMaterials.DefaultRelief(name));
+            m.SetTexture("_DetailAlbedoMap", relief);
+            PhotonReady(m);
+            Save(m);
+        }
+
+        private static void LitClass(Shader lit, string name, Color linear, float metallic, float smoothness)
+        {
+            var m = new Material(lit) { name = name };
+            m.SetColor("_BaseColor", linear.gamma);
+            m.SetFloat("_Metallic", metallic);
+            m.SetFloat("_Smoothness", smoothness);
+            PhotonReady(m);
+            Save(m);
+        }
+
+        /// <summary>цветное стекло: полупрозрачное, гладкое, без теней</summary>
+        private static void GlassClass(Shader lit, string name, Color linear)
+        {
+            var m = new Material(lit) { name = name };
+            MakeTransparent(m, BlendMode.SrcAlpha, BlendMode.OneMinusSrcAlpha, 0f);
+            Color c = linear.gamma;
+            c.a = 0.45f;
+            m.SetColor("_BaseColor", c);
+            m.SetFloat("_Smoothness", 0.92f);
+            Save(m);
+        }
+
+        /// <summary>карту света фотонов сцена подставляет в _EmissionMap: вариант с эмиссией должен быть в сборке</summary>
+        private static void PhotonReady(Material m)
+        {
+            m.EnableKeyword("_EMISSION");
+            m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+            m.SetColor("_EmissionColor", Color.white);
         }
 
         private static Shader FindShader(string name)
@@ -343,14 +423,23 @@ namespace BeamBeat.Spike.EditorTools
         }
 
         /// <summary>
-        /// Зал: своё приложение рядом со стендом замеров, горизонтальный экран в обе стороны. Ввод — старый
+        /// Горизонтальное приложение рядом со стендом замеров (зал, срез), экран в обе стороны. Ввод — старый
         /// Input Manager (джойстик и кнопки на IMGUI): проверяем, что он включён.
         /// </summary>
-        private static void ConfigureHallAndroid()
+        private static void ConfigureLandscapeAndroid(string appId, string productName)
         {
             ConfigureAndroid();
-            PlayerSettings.productName = "BeamBeat Hall";
-            PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "org.beambeat.hall");
+            PlayerSettings.productName = productName;
+            PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, appId);
+            ConfigureLandscape();
+        }
+
+        /// <summary>
+        /// Горизонталь в обе стороны и старый Input Manager: общее для горизонтальных сборок под Android и iOS.
+        /// Ориентация и ввод в PlayerSettings общие для всех платформ.
+        /// </summary>
+        private static void ConfigureLandscape()
+        {
             PlayerSettings.defaultInterfaceOrientation = UIOrientation.AutoRotation;
             PlayerSettings.allowedAutorotateToLandscapeLeft = true;
             PlayerSettings.allowedAutorotateToLandscapeRight = true;
@@ -374,6 +463,51 @@ namespace BeamBeat.Spike.EditorTools
                 else Debug.LogWarning("BEAMBEAT BUILD нет поля activeInputHandler");
             }
         }
+
+#if UNITY_IOS
+        /// <summary>
+        /// iOS без платного аккаунта Apple Developer: автоподпись выключена и команды нет, Xcode-проект собирается
+        /// без подписи (CODE_SIGNING_ALLOWED=NO), а подписывает готовый .ipa бесплатным Apple ID Sideloadly на Mac.
+        /// Только Metal (на нём проверен compute фотонов в сборке под macOS), IL2CPP (другого на iOS нет), iOS 15+.
+        /// </summary>
+        private static void ConfigureLandscapeIOS(string appId, string productName)
+        {
+            NamedBuildTarget ios = NamedBuildTarget.iOS;
+            PlayerSettings.productName = productName;
+            PlayerSettings.SetApplicationIdentifier(ios, appId);
+            PlayerSettings.SetScriptingBackend(ios, ScriptingImplementation.IL2CPP);
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.iOS, false);
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.iOS, new[] { GraphicsDeviceType.Metal });
+            PlayerSettings.bundleVersion = "0.1";
+            PlayerSettings.iOS.buildNumber = "1";
+            PlayerSettings.iOS.targetOSVersionString = "15.0";
+            PlayerSettings.iOS.targetDevice = iOSTargetDevice.iPhoneAndiPad;
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+            PlayerSettings.iOS.appleEnableAutomaticSigning = false;
+            PlayerSettings.iOS.appleDeveloperTeamID = "";
+            // на iPad без этого флага приложение обязано поддерживать все ориентации (Split View), и горизонталь
+            // не закрепляется
+            PlayerSettings.iOS.requiresFullScreen = true;
+            PlayerSettings.statusBarHidden = true;
+            ConfigureLandscape();
+
+            // джойстик у нижнего края: системный жест «домой» срабатывает только со второго свайпа.
+            // Перечисление живёт в UnityEngine.iOS, поэтому пишем значение в настройки проекта (15 — все края)
+            UnityEngine.Object[] settings = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset");
+            if (settings.Length > 0)
+            {
+                var so = new SerializedObject(settings[0]);
+                SerializedProperty defer = so.FindProperty("deferSystemGesturesMode");
+                if (defer != null)
+                {
+                    defer.intValue = 15;
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                }
+                else Debug.LogWarning("BEAMBEAT BUILD нет поля deferSystemGesturesMode");
+            }
+            Debug.Log($"BEAMBEAT BUILD iOS: {PlayerSettings.GetApplicationIdentifier(ios)}, iOS {PlayerSettings.iOS.targetOSVersionString}+, Metal, без подписи");
+        }
+#endif
 
         private static void ConfigureMac()
         {

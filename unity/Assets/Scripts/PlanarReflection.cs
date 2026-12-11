@@ -15,6 +15,7 @@ namespace BeamBeat.Spike
     {
         /// <summary>небольшой зазор над водой: иначе кромка бассейна мерцает</summary>
         private const float ClipOffset = 0.02f;
+        private static readonly int GlobalId = Shader.PropertyToID("_BB_PlanarRefl");
 
         private Camera main;
         private Camera refl;
@@ -35,6 +36,8 @@ namespace BeamBeat.Spike
                 if (refl != null) refl.enabled = value;
                 if (water != null && !value) water.SetTexture("_ReflTex", Texture2D.blackTexture);
                 else if (water != null) water.SetTexture("_ReflTex", target);
+                // то же отражение для луж на полу (Concrete, класс Floor)
+                Shader.SetGlobalTexture(GlobalId, value && target != null ? (Texture)target : Texture2D.blackTexture);
             }
         }
 
@@ -97,6 +100,7 @@ namespace BeamBeat.Spike
             target = new RenderTexture(w, h, 24, RenderTextureFormat.DefaultHDR) { name = "WaterReflection" };
             refl.targetTexture = target;
             if (water != null && On) water.SetTexture("_ReflTex", target);
+            if (On) Shader.SetGlobalTexture(GlobalId, target);
         }
 
         private void Begin(ScriptableRenderContext context, Camera cam)

@@ -3,6 +3,7 @@
 // его считает URP. Пишется отражённый свет и всё, что прошло через зеркало или линзу, то есть каустики.
 // Считается в правой системе координат стенда (Y вверх); Unity зеркалит только картинку.
 #pragma kernel Trace
+#pragma kernel TileResolve
 #pragma kernel Resolve
 #pragma kernel Blur
 
@@ -16,10 +17,47 @@ StructuredBuffer<Prim> _Prims;
 StructuredBuffer<Face> _Faces;
 StructuredBuffer<int> _TexFace;
 RWStructuredBuffer<uint> _Acc;
+// накопление одного класса света (статичный или подвижный, см. SpikePhotons): rgb — средняя энергия,
+// a — сколько фотонов в выборке всего (среднее за кадр × длина истории): по нему размытие выбирает радиус
 RWStructuredBuffer<float4> _Accum;
+// на тексель: x — среднее число фотонов за кадр, y — длина истории в кадрах
+RWStructuredBuffer<float2> _Mom;
+// плитки 8×8 текселей атласа: фотоны подвижного света за кадр и их статистика (x среднее, y средний квадрат,
+// z длина истории, w — 1, если в этом кадре история сброшена)
+RWStructuredBuffer<uint> _Tiles;
+RWStructuredBuffer<float4> _TileMom;
+// размытый статичный свет: копится, пока не сойдётся, дальше не меняется
+RWStructuredBuffer<float4> _StaticOut;
 RWTexture2D<float4> _Out;
+// пирамида накопления: уровни 1–4 (блоки 2…16 текселей), среднее по блоку. Грани выровнены по 16 текселей,
+// поэтому блок любого уровня целиком внутри одной грани. Resolve пишет (_W*), Blur читает с фильтрацией (_L*)
+RWTexture2D<float4> _W1;
+RWTexture2D<float4> _W2;
+RWTexture2D<float4> _W3;
+RWTexture2D<float4> _W4;
+Texture2D<float4> _L1;
+Texture2D<float4> _L2;
+Texture2D<float4> _L3;
+Texture2D<float4> _L4;
+// сила сброса истории по плиткам 8×8 (0..1): TileResolve пишет, Resolve читает с фильтрацией — без ступенек
+RWTexture2D<float> _TileRW;
+Texture2D<float> _TileR;
+SamplerState sampler_linear_clamp;
 
 int _PrimCount;
+// сколько примитивов видит фотон этого прохода: статичный свет — только статику (герой его не заслоняет)
+int _TraceCount;
+int _TilesW;
+int _TileCount;
+int _TilesH;
+// 1 — только пересобрать пирамиду из готового накопления, фотоны не трогать
+int _PyrOnly;
+// предел длины истории (кадров); _Reset — сбросить историю всем; _UseTiles — сброс по плиткам; _BlurMode: 0 —
+// размыть статичный свет в _StaticOut, 1 — подвижный и сложить со статичным в текстуру
+float _HMax;
+int _Reset;
+int _UseTiles;
+int _BlurMode;
 int _StaticCount;
 float4 _LightPos;
 float4 _LightPower;
@@ -30,8 +68,9 @@ int _AtlasW;
 int _AtlasH;
 int _Texels;
 float _InvK;
-float _Alpha;
 int _BlurR;
+// сколько фотонов нужно для оценки без заметного шума: радиус растёт, пока их не наберётся
+float _TargetCount;
 float _EmissionScale;
 
 float nz(float x) { return x >= 0.0 ? max(x, 1e-7) : min(x, -1e-7); }
@@ -179,7 +218,7 @@ void Trace(uint3 gid : SV_DispatchThreadID)
     {
         float ht;
         int hidx;
-        traceScene(o, d, 1e4, (uint)_PrimCount, ht, hidx);
+        traceScene(o, d, 1e4, (uint)_TraceCount, ht, hidx);
         if (hidx < 0) { break; }
         uint hi = (uint)hidx;
         float3 hp = o + d * ht;
@@ -225,11 +264,13 @@ void Trace(uint3 gid : SV_DispatchThreadID)
             int4 rc = _Faces[fh.f].rect;
             int tx = rc.x + (int)(fh.uv.x * (float)rc.z);
             int ty = rc.y + (int)(fh.uv.y * (float)rc.w);
-            uint idx = (uint)(ty * _AtlasW + tx) * 3u;
+            uint idx = (uint)(ty * _AtlasW + tx) * 4u;
             float dth = rnd(s);
             InterlockedAdd(_Acc[idx], (uint)(pw.r + dth));
             InterlockedAdd(_Acc[idx + 1u], (uint)(pw.g + dth));
             InterlockedAdd(_Acc[idx + 2u], (uint)(pw.b + dth));
+            InterlockedAdd(_Acc[idx + 3u], 1u);
+            if (_UseTiles != 0) { InterlockedAdd(_Tiles[(uint)((ty >> 3) * _TilesW + (tx >> 3))], 1u); }
         }
         if (diff >= bounces) { break; }
         diff++;
@@ -239,48 +280,197 @@ void Trace(uint3 gid : SV_DispatchThreadID)
     }
 }
 
-// сумма фотонов → освещённость, накопление между кадрами
+// Накопление по статистике, как временная часть SVGF, но в единицах фотонов. Плитка 8×8 текселей (0,5 м)
+// помнит среднее и разброс числа фотонов за кадр. Насколько новое число вышло за 3σ (не меньше пуассоновского
+// разброса) + 2, настолько плавно укорачивается история: свет у факела догоняет за кадр-два, а вдали, где при
+// ходьбе почти ничего не меняется, копится до _HMax кадров. Сила сброса — текстура, Resolve читает её
+// с билинейной фильтрацией, чтобы границы плиток не было видно.
 [numthreads(64, 1, 1)]
-void Resolve(uint3 gid : SV_DispatchThreadID)
+void TileResolve(uint3 gid : SV_DispatchThreadID)
 {
     uint i = gid.x;
-    if (i >= (uint)_Texels) { return; }
+    if (i >= (uint)_TileCount) { return; }
+    float c = (float)_Tiles[i];
+    _Tiles[i] = 0u;
+    float4 m = _TileMom[i];
+    float sigma = sqrt(max(m.y - m.x * m.x, m.x));
+    float r = (_Reset != 0 || m.z < 0.5) ? 1.0 : saturate((abs(c - m.x) - (3.0 * sigma + 2.0)) / (sigma + 2.0));
+    float h = min(m.z * (1.0 - r) + 1.0, _HMax);
+    float a = 1.0 / h;
+    _TileMom[i] = float4(lerp(m.x, c, a), lerp(m.y, c * c, a), h, 0.0);
+    _TileRW[int2(i % (uint)_TilesW, i / (uint)_TilesW)] = r;
+}
+
+// один тексель: сумма фотонов → освещённость, накопление по истории. a — фотонов в выборке всего
+float4 ResolveTexel(uint i, int2 p)
+{
     int f = _TexFace[i];
-    if (f < 0) { return; }
-    uint b = i * 3u;
+    if (f < 0) { return float4(0.0, 0.0, 0.0, 0.0); }
+    if (_PyrOnly != 0) { return _Accum[i]; }
+    uint b = i * 4u;
     // каждый тексель обрабатывает один поток, атомарность здесь не нужна
-    uint r0 = _Acc[b];
-    uint g0 = _Acc[b + 1u];
-    uint b0 = _Acc[b + 2u];
+    float3 e = float3((float)_Acc[b], (float)_Acc[b + 1u], (float)_Acc[b + 2u]) * _InvK * _Faces[f].info.x;
+    float n0 = (float)_Acc[b + 3u];
     _Acc[b] = 0u;
     _Acc[b + 1u] = 0u;
     _Acc[b + 2u] = 0u;
-    float3 e = float3((float)r0, (float)g0, (float)b0) * _InvK * _Faces[f].info.x;
-    _Accum[i] = lerp(_Accum[i], float4(e, 1.0), _Alpha);
+    _Acc[b + 3u] = 0u;
+    float2 mo = _Mom[i];
+    float h = mo.y;
+    if (_Reset != 0) { h = 0.0; }
+    if (_UseTiles != 0)
+    {
+        float2 uv = ((float2(p) + 0.5) / 8.0) / float2(_TilesW, _TilesH);
+        h *= 1.0 - _TileR.SampleLevel(sampler_linear_clamp, uv, 0.0);
+    }
+    h = min(h + 1.0, _HMax);
+    float a = 1.0 / h;
+    float4 acc = _Accum[i];
+    float3 rgb = lerp(acc.rgb, e, a);
+    mo.x = lerp(mo.x, n0, a);
+    mo.y = h;
+    _Mom[i] = mo;
+    float4 v = float4(rgb, mo.x * h);
+    _Accum[i] = v;
+    return v;
 }
 
-// размытие внутри грани → текстура света. В отличие от веба сюда же умножается цвет грани и масштаб яркости:
-// штатный URP/Lit читает текстуру как карту свечения и на альбедо её не умножает
+// Группа 8×8 потоков на блок 16×16 текселей, поток — на квадрат 2×2: накопление и сразу пирамида средних
+// в общей памяти. Атлас читается один раз.
+groupshared float4 gs1[8][8];
+groupshared float4 gs2[4][4];
+groupshared float4 gs3[2][2];
+
+[numthreads(8, 8, 1)]
+void Resolve(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    int2 t = int2(tid.xy);
+    int2 p = int2(gid.xy) * 16 + t * 2;
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll] for (int dy = 0; dy < 2; dy++)
+    {
+        [unroll] for (int dx = 0; dx < 2; dx++)
+        {
+            int2 q = p + int2(dx, dy);
+            sum += ResolveTexel((uint)(q.y * _AtlasW + q.x), q);
+        }
+    }
+    float4 v1 = sum * 0.25;
+    _W1[int2(gid.xy) * 8 + t] = v1;
+    gs1[t.y][t.x] = v1;
+    GroupMemoryBarrierWithGroupSync();
+    if (t.x < 4 && t.y < 4)
+    {
+        int2 o = t * 2;
+        float4 v2 = 0.25 * (gs1[o.y][o.x] + gs1[o.y][o.x + 1] + gs1[o.y + 1][o.x] + gs1[o.y + 1][o.x + 1]);
+        _W2[int2(gid.xy) * 4 + t] = v2;
+        gs2[t.y][t.x] = v2;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t.x < 2 && t.y < 2)
+    {
+        int2 o = t * 2;
+        float4 v3 = 0.25 * (gs2[o.y][o.x] + gs2[o.y][o.x + 1] + gs2[o.y + 1][o.x] + gs2[o.y + 1][o.x + 1]);
+        _W3[int2(gid.xy) * 2 + t] = v3;
+        gs3[t.y][t.x] = v3;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t.x == 0 && t.y == 0)
+    {
+        _W4[int2(gid.xy)] = 0.25 * (gs3[0][0] + gs3[0][1] + gs3[1][0] + gs3[1][1]);
+    }
+}
+
+float4 FetchLevel(int k, float2 uv)
+{
+    if (k == 1) { return _L1.SampleLevel(sampler_linear_clamp, uv, 0.0); }
+    if (k == 2) { return _L2.SampleLevel(sampler_linear_clamp, uv, 0.0); }
+    if (k == 3) { return _L3.SampleLevel(sampler_linear_clamp, uv, 0.0); }
+    return _L4.SampleLevel(sampler_linear_clamp, uv, 0.0);
+}
+
+// Гладкая оценка уровня k вокруг текселя p: четыре билинейные выборки со сдвигом на полблока — это квадратичный
+// B-сплайн, у него нет ни квадратов, ни ромбов. Выборки прижаты к своей грани: свет соседних граней не подмешивается.
+float4 SmoothLevel(int k, int2 p, int4 rc)
+{
+    float s = (float)(1 << k);
+    float2 size = float2(_AtlasW, _AtlasH) / s;
+    float2 lo = float2(rc.xy) / s + 0.5;
+    float2 hi = float2(rc.xy + rc.zw) / s - 0.5;
+    float2 c = (float2(p) + 0.5) / s;
+    float4 v = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll] for (int j = 0; j < 4; j++)
+    {
+        float2 o = float2((j & 1) != 0 ? 0.5 : -0.5, (j & 2) != 0 ? 0.5 : -0.5);
+        v += FetchLevel(k, clamp(c + o, lo, hi) / size);
+    }
+    return v * 0.25;
+}
+
+float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+// Шумоподавление — родное для фотонных карт: оценка по ~_TargetCount ближайшим фотонам. У каждого текселя берётся
+// самый мелкий уровень пирамиды (блоки 1, 2, 4, 8, 16 текселей), где фотонов с учётом истории хватает, и плавно
+// смешивается с предыдущим. У факела свет резкий, вдали — гладкий ровно настолько, насколько не хватает фотонов.
+// Край тени держит правило пересечения доверительных интервалов. Результат × цвет грани × масштаб яркости:
+// штатный URP/Lit читает текстуру как карту свечения и на альбедо её не умножает.
 [numthreads(8, 8, 1)]
 void Blur(uint3 gid : SV_DispatchThreadID)
 {
     int2 p = int2(gid.xy);
     if (p.x >= _AtlasW || p.y >= _AtlasH) { return; }
-    int f = _TexFace[p.y * _AtlasW + p.x];
+    uint i = (uint)(p.y * _AtlasW + p.x);
+    int f = _TexFace[i];
     if (f < 0) { return; }
     int4 rc = _Faces[f].rect;
-    float3 sum = float3(0.0, 0.0, 0.0);
-    float ws = 0.0;
-    [loop] for (int dy = -_BlurR; dy <= _BlurR; dy++)
+    float4 own = _Accum[i];
+    float3 light = own.rgb;
+    if (_TargetCount <= 0.0)
     {
-        [loop] for (int dx = -_BlurR; dx <= _BlurR; dx++)
+        // шумодав выключен (сравнение): прежнее фиксированное размытие 3×3 внутри грани
+        float3 sum = float3(0.0, 0.0, 0.0);
+        float ws = 0.0;
+        [unroll] for (int dy = -1; dy <= 1; dy++)
         {
-            int2 q = p + int2(dx, dy);
-            if (q.x < rc.x || q.y < rc.y || q.x >= rc.x + rc.z || q.y >= rc.y + rc.w) { continue; }
-            float w = 1.0 / (1.0 + (float)(dx * dx + dy * dy));
-            sum += _Accum[q.y * _AtlasW + q.x].rgb * w;
-            ws += w;
+            [unroll] for (int dx = -1; dx <= 1; dx++)
+            {
+                int2 q = p + int2(dx, dy);
+                if (q.x < rc.x || q.y < rc.y || q.x >= rc.x + rc.z || q.y >= rc.y + rc.w) { continue; }
+                float w = 1.0 / (1.0 + (float)(dx * dx + dy * dy));
+                sum += _Accum[q.y * _AtlasW + q.x].rgb * w;
+                ws += w;
+            }
+        }
+        light = sum / ws;
+    }
+    else if (own.a < _TargetCount)
+    {
+        float3 prev = own.rgb;
+        float prevN = own.a;
+        [loop] for (int k = 1; k <= 4; k++)
+        {
+            float4 v = SmoothLevel(k, p, rc);
+            // фотонов под ядром: среднее на тексель × площадь ядра (сплайн шириной в 3 блока, берём 2×2 блока)
+            float n = v.a * (float)(4 << (2 * k));
+            float lp = Luma(prev), la = Luma(v.rgb);
+            float tol = 2.0 * max(lp, la) * (rsqrt(max(prevN, 1.0)) + rsqrt(max(n, 1.0)));
+            if (prevN >= 4.0 && abs(la - lp) > tol) { break; }
+            if (n >= _TargetCount || k == 4)
+            {
+                // между уровнями — плавно по числу фотонов
+                float t = saturate((_TargetCount - prevN) / max(n - prevN, 1e-3));
+                light = lerp(prev, v.rgb, t);
+                break;
+            }
+            prev = v.rgb;
+            prevN = n;
+            light = v.rgb;
         }
     }
-    _Out[p] = float4(sum / ws * _Faces[f].alb.rgb * _EmissionScale, 1.0);
+    if (_BlurMode == 0)
+    {
+        _StaticOut[i] = float4(light, 0.0);
+        return;
+    }
+    _Out[p] = float4((light + _StaticOut[i].rgb) * _Faces[f].alb.rgb * _EmissionScale, 1.0);
 }

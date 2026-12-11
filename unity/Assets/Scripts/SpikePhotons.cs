@@ -51,16 +51,40 @@ namespace BeamBeat.Spike
         public RenderTexture LightTex { get; private set; }
         public int Photons { get; }
         public int Bounces { get; }
-        /// <summary>карта света сошлась, трассировка стоит</summary>
-        public bool Settled => settle && still >= SettleFrames;
+        /// <summary>карта света сошлась, трассировка стоит: подвижный свет стоит и статичный заморожен</summary>
+        public bool Settled => settle && still >= SettleFrames && !StaticActive;
+
+        /// <summary>
+        /// Статичный свет (источники, которые ни разу не двигались: кристалл) копится отдельно, только по статике,
+        /// StaticFrames кадров подряд, потом размывается последний раз и замораживается: дальше фотоны гоняются
+        /// только от подвижных. Герой статичный свет не заслоняет — его вклад в отражённый свет мал.
+        /// </summary>
+        public const int StaticFrames = 240;
+        /// <summary>предел истории подвижного света при ходьбе, кадров; стоя — HMaxStill. Сброс по плиткам (TileResolve)</summary>
+        public const int DynHMax = 32;
+        public const int HMaxStill = 256;
+        private bool StaticActive => settle && staticLights > 0 && staticH < StaticFrames;
 
         private readonly ComputeShader cs;
-        private readonly int kTrace, kResolve, kBlur;
+        private readonly int kTrace, kTileResolve, kResolve, kBlur;
+        /// <summary>фотонов на оценку без заметного шума: по нему растёт радиус усреднения (Photons.compute, Blur)</summary>
+        public const float TargetCount = 24f;
+        /// <summary>адаптивный шумодав; false — прежнее фиксированное размытие (для сравнения на телефоне)</summary>
+        public bool Denoise = true;
         private readonly bool settle;
         private readonly int blur;
         private readonly LightData[] lights;
         private int[] faceRect;
-        private ComputeBuffer prims, faces, texFace, acc, accum;
+        private ComputeBuffer prims, faces, texFace, acc, accumS, accumD, momS, momD, tiles, tileMom, staticOut;
+        /// <summary>пирамида накопления (уровни 1–4) и сила сброса по плиткам: Photons.compute, Resolve и Blur</summary>
+        private RenderTexture[] pyramid;
+        private RenderTexture tileR;
+        /// <summary>источник двигался хоть раз (MoveLight): его свет подвижный</summary>
+        private readonly bool[] moving;
+        private int staticLights;
+        private int staticH;
+        private bool resetStatic = true, resetDyn = true;
+        private int tilesW, tilesH, tileCount;
         private PrimGpu[] packed;
         private int staticCount;
         private int texels;
@@ -76,23 +100,26 @@ namespace BeamBeat.Spike
             blur = blurRadius;
             settle = settleWhenStill;
             lights = data.lights.Take(MaxLights).ToArray();
+            // без settle (стенд замеров) весь свет считается подвижным, как раньше
+            moving = Enumerable.Repeat(!settle, lights.Length).ToArray();
+            staticLights = moving.Count(m => !m);
             kTrace = cs.FindKernel("Trace");
+            kTileResolve = cs.FindKernel("TileResolve");
             kResolve = cs.FindKernel("Resolve");
             kBlur = cs.FindKernel("Blur");
             Pack(data, density);
             Upload(data);
         }
 
+        /// <summary>выравнивание граней в атласе, текселей: блок верхнего уровня пирамиды</summary>
+        private const int Align = 16;
+        /// <summary>статичный свет размывается раз в столько запусков (и в последний): он копится, а не движется</summary>
+        private const int StaticFilterEvery = 16;
+
         /// <summary>оси развёртки грани с нормалью вдоль оси k: как в атласе света у веба</summary>
         public static int UAxis(int k) { return k == 0 ? 2 : 0; }
 
         public static int VAxis(int k) { return k == 1 ? 2 : 1; }
-
-        /// <summary>вес очередного кадра в накоплении: still — сколько кадров подряд сцена не менялась</summary>
-        public static float AccumAlpha(int still)
-        {
-            return still <= FlushFrames ? MovingAlpha : 1f / (1f / MovingAlpha + still - FlushFrames);
-        }
 
         /// <summary>uv вершины грани в атласе: cu, cv — 0 или 1 вдоль осей развёртки</summary>
         public Vector2 FaceUv(int prim, int face, float cu, float cv)
@@ -115,8 +142,9 @@ namespace BeamBeat.Spike
                 PrimData b = data.prims[f / 6];
                 int k = (f % 6) / 2;
                 float du = 2f * b.h[UAxis(k)], dv = 2f * b.h[VAxis(k)];
-                fw[f] = Mathf.Max(2, Mathf.Min(512, Mathf.CeilToInt(du * density)));
-                fh[f] = Mathf.Max(2, Mathf.Min(512, Mathf.CeilToInt(dv * density)));
+                // кратно 16: блок любого уровня пирамиды целиком внутри грани (полочная упаковка сама выровняет углы)
+                fw[f] = Mathf.Min(512, Align * Mathf.Max(1, Mathf.CeilToInt(du * density / Align)));
+                fh[f] = Mathf.Min(512, Align * Mathf.Max(1, Mathf.CeilToInt(dv * density / Align)));
                 invArea[f] = fw[f] * fh[f] / Mathf.Max(1e-6f, du * dv);
             }
             // устойчивая сортировка, как Array.prototype.sort: одинаковые по высоте грани остаются в исходном порядке
@@ -160,10 +188,31 @@ namespace BeamBeat.Spike
             faces.SetData(faceData);
             texFace = new ComputeBuffer(texels, sizeof(int));
             texFace.SetData(owner);
-            acc = new ComputeBuffer(texels * 3, sizeof(uint));
-            acc.SetData(new uint[texels * 3]);
-            accum = new ComputeBuffer(texels, sizeof(float) * 4);
-            accum.SetData(new Vector4[texels]);
+            // на тексель: энергия rgb и число фотонов за кадр
+            acc = new ComputeBuffer(texels * 4, sizeof(uint));
+            acc.SetData(new uint[texels * 4]);
+            var zero4 = new Vector4[texels];
+            var zero2 = new Vector2[texels];
+            accumS = new ComputeBuffer(texels, sizeof(float) * 4);
+            accumS.SetData(zero4);
+            accumD = new ComputeBuffer(texels, sizeof(float) * 4);
+            accumD.SetData(zero4);
+            staticOut = new ComputeBuffer(texels, sizeof(float) * 4);
+            staticOut.SetData(zero4);
+            momS = new ComputeBuffer(texels, sizeof(float) * 2);
+            momS.SetData(zero2);
+            momD = new ComputeBuffer(texels, sizeof(float) * 2);
+            momD.SetData(zero2);
+            tilesW = w / 8;
+            tilesH = h / 8;
+            tileCount = tilesW * tilesH;
+            tiles = new ComputeBuffer(tileCount, sizeof(uint));
+            tiles.SetData(new uint[tileCount]);
+            tileMom = new ComputeBuffer(tileCount, sizeof(float) * 4);
+            tileMom.SetData(new Vector4[tileCount]);
+            tileR = NewRw("PhotonTileReset", tilesW, tilesH, RenderTextureFormat.RHalf);
+            pyramid = new RenderTexture[4];
+            for (int k = 0; k < 4; k++) pyramid[k] = NewRw("PhotonPyramid" + (k + 1), w >> (k + 1), h >> (k + 1), RenderTextureFormat.ARGBHalf);
 
             LightTex = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
             {
@@ -178,6 +227,20 @@ namespace BeamBeat.Spike
             RenderTexture.active = LightTex;
             GL.Clear(false, true, Color.black);
             RenderTexture.active = prev;
+        }
+
+        private static RenderTexture NewRw(string name, int w, int h, RenderTextureFormat format)
+        {
+            var rt = new RenderTexture(w, h, 0, format, RenderTextureReadWrite.Linear)
+            {
+                name = name,
+                enableRandomWrite = true,
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp,
+                useMipMap = false,
+            };
+            rt.Create();
+            return rt;
         }
 
         /// <summary>примитивы в том же порядке и формате, что у веба: статика, затем герой и факел</summary>
@@ -213,13 +276,26 @@ namespace BeamBeat.Spike
             cs.SetBuffer(kTrace, "_Prims", prims);
             cs.SetBuffer(kTrace, "_Faces", faces);
             cs.SetBuffer(kTrace, "_Acc", acc);
+            cs.SetBuffer(kTrace, "_Tiles", tiles);
+            cs.SetInt("_TilesW", tilesW);
+            cs.SetInt("_TilesH", tilesH);
+            cs.SetInt("_TileCount", tileCount);
+            cs.SetTexture(kTileResolve, "_TileRW", tileR);
+            cs.SetTexture(kResolve, "_TileR", tileR);
+            for (int k = 0; k < 4; k++)
+            {
+                cs.SetTexture(kResolve, "_W" + (k + 1), pyramid[k]);
+                cs.SetTexture(kBlur, "_L" + (k + 1), pyramid[k]);
+            }
+            cs.SetBuffer(kTileResolve, "_Tiles", tiles);
+            cs.SetBuffer(kTileResolve, "_TileMom", tileMom);
             cs.SetBuffer(kResolve, "_Faces", faces);
             cs.SetBuffer(kResolve, "_TexFace", texFace);
             cs.SetBuffer(kResolve, "_Acc", acc);
-            cs.SetBuffer(kResolve, "_Accum", accum);
-            cs.SetBuffer(kBlur, "_Faces", faces);
+            cs.SetBuffer(kResolve, "_TileMom", tileMom);
             cs.SetBuffer(kBlur, "_TexFace", texFace);
-            cs.SetBuffer(kBlur, "_Accum", accum);
+            cs.SetBuffer(kBlur, "_Faces", faces);
+            cs.SetBuffer(kBlur, "_StaticOut", staticOut);
             cs.SetTexture(kBlur, "_Out", LightTex);
         }
 
@@ -237,8 +313,10 @@ namespace BeamBeat.Spike
 
         /// <summary>
         /// Свет на этот кадр: фотоны → накопление → размытие. repeats повторяет всю работу (нагрузка mult).
-        /// В Unity-сцене ничего не движется, поэтому при settle карта сходится через SettleFrames кадров и дальше
-        /// не считается; settle = false считает её каждый кадр, как веб при ходьбе героя.
+        /// Статичный и подвижный свет копятся раздельно: статичный до StaticFrames кадров и замораживается,
+        /// подвижный — с историей до DynHMax кадров (стоя HMaxStill) и сбросом там, где свет изменился. При settle
+        /// трассировка встаёт, когда герой стоит SettleFrames кадров и статичный свет заморожен; settle = false
+        /// считает весь свет подвижным с историей в 5 кадров, как веб при ходьбе героя.
         /// </summary>
         public void Run(int repeats)
         {
@@ -246,24 +324,95 @@ namespace BeamBeat.Spike
             if (Settled) return;
             for (int rep = 0; rep < repeats; rep++)
             {
-                for (int li = 0; li < lights.Length; li++)
+                cs.SetFloat("_TargetCount", Denoise ? TargetCount : 0f);
+                bool dynActive = !settle || still < SettleFrames || first;
+                bool staticFiltered = false;
+                if (StaticActive)
                 {
-                    LightData l = lights[li];
-                    int n = li == 0 ? Photons : Photons >> 1;
-                    if (n <= 0) continue;
-                    float pp = l.power / n * K;
-                    cs.SetVector("_LightPos", new Vector4(l.pos[0], l.pos[1], l.pos[2], 0f));
-                    cs.SetVector("_LightPower", new Vector4(l.color[0] * pp, l.color[1] * pp, l.color[2] * pp, 0f));
-                    cs.SetInt("_Photons", n);
-                    cs.SetInt("_Seed", unchecked(frame * 7919 + 13 + li * 104729));
-                    cs.Dispatch(kTrace, (n + 63) / 64, 1, 1);
+                    TraceLights(false);
+                    Accumulate(accumS, momS, resetStatic, false, StaticFrames, false);
+                    resetStatic = false;
+                    staticH++;
+                    if (staticH % StaticFilterEvery == 1 || staticH >= StaticFrames)
+                    {
+                        Filter(accumS, 0);
+                        staticFiltered = true;
+                    }
                 }
-                cs.SetFloat("_Alpha", first ? 1f : settle ? AccumAlpha(still) : MovingAlpha);
+                if (dynActive)
+                {
+                    TraceLights(true);
+                    bool tilesOn = Denoise && settle;
+                    // стоя история длинная всегда; при ходьбе без сброса по плиткам — прежние 5 кадров (α = 0,2)
+                    float hMax = !settle ? 1f / MovingAlpha : still > FlushFrames ? HMaxStill : tilesOn ? DynHMax : 1f / MovingAlpha;
+                    if (tilesOn)
+                    {
+                        cs.SetInt("_Reset", resetDyn ? 1 : 0);
+                        cs.SetFloat("_HMax", hMax);
+                        cs.Dispatch(kTileResolve, (tileCount + 63) / 64, 1, 1);
+                    }
+                    Accumulate(accumD, momD, resetDyn, tilesOn, hMax, false);
+                    resetDyn = false;
+                }
+                else if (staticFiltered)
+                {
+                    // пирамиду занимал статичный свет: собрать заново из готового подвижного накопления
+                    Accumulate(accumD, momD, false, false, 1f, true);
+                }
+                if (dynActive || staticFiltered) Filter(accumD, 1);
                 first = false;
-                cs.Dispatch(kResolve, (texels + 63) / 64, 1, 1);
-                cs.Dispatch(kBlur, (AtlasW + 7) / 8, (AtlasH + 7) / 8, 1);
                 frame++;
             }
+        }
+
+        /// <summary>фотоны подвижных (dynamic) или статичных источников в acc</summary>
+        private void TraceLights(bool dynamic)
+        {
+            cs.SetInt("_TraceCount", dynamic ? packed.Length : staticCount);
+            // плитки считают только подвижный свет и только когда их потом разберёт TileResolve
+            cs.SetInt("_UseTiles", dynamic && Denoise && settle ? 1 : 0);
+            for (int li = 0; li < lights.Length; li++)
+            {
+                if (moving[li] != dynamic) continue;
+                LightData l = lights[li];
+                int n = li == 0 ? Photons : Photons >> 1;
+                if (n <= 0) continue;
+                float pp = l.power / n * K;
+                cs.SetVector("_LightPos", new Vector4(l.pos[0], l.pos[1], l.pos[2], 0f));
+                cs.SetVector("_LightPower", new Vector4(l.color[0] * pp, l.color[1] * pp, l.color[2] * pp, 0f));
+                cs.SetInt("_Photons", n);
+                cs.SetInt("_Seed", unchecked(frame * 7919 + 13 + li * 104729 + (dynamic ? 0 : 52361)));
+                cs.Dispatch(kTrace, (n + 63) / 64, 1, 1);
+            }
+        }
+
+        /// <summary>acc → накопление одного класса света</summary>
+        private void Accumulate(ComputeBuffer accum, ComputeBuffer mom, bool reset, bool useTiles, float hMax, bool pyramidOnly)
+        {
+            cs.SetInt("_PyrOnly", pyramidOnly ? 1 : 0);
+            cs.SetBuffer(kResolve, "_Accum", accum);
+            cs.SetBuffer(kResolve, "_Mom", mom);
+            cs.SetInt("_Reset", reset ? 1 : 0);
+            cs.SetInt("_UseTiles", useTiles ? 1 : 0);
+            cs.SetFloat("_HMax", hMax);
+            // группа на блок 16×16 текселей: накопление и сразу пирамида
+            cs.Dispatch(kResolve, AtlasW / Align, AtlasH / Align, 1);
+        }
+
+        /// <summary>адаптивное размытие: mode 0 — статичный свет в staticOut, 1 — подвижный + статичный в LightTex</summary>
+        private void Filter(ComputeBuffer accum, int mode)
+        {
+            cs.SetBuffer(kBlur, "_Accum", accum);
+            cs.SetInt("_BlurMode", mode);
+            cs.Dispatch(kBlur, (AtlasW + 7) / 8, (AtlasH + 7) / 8, 1);
+        }
+
+        /// <summary>статика или статичные источники изменились (дверь, кристалл зажёгся): копить статичный свет заново</summary>
+        public void InvalidateStatic()
+        {
+            staticH = 0;
+            resetStatic = true;
+            if (staticLights == 0) staticOut.SetData(new Vector4[texels]);
         }
 
         /// <summary>
@@ -289,6 +438,14 @@ namespace BeamBeat.Spike
             if (index >= lights.Length) return;
             lights[index].pos = new[] { pos.x, pos.y, pos.z };
             still = 0;
+            if (!moving[index])
+            {
+                // источник впервые сдвинулся: его фотоны уже лежат в статичном накоплении — копить заново без него
+                moving[index] = true;
+                staticLights--;
+                resetDyn = true;
+                InvalidateStatic();
+            }
         }
 
         public void Dispose()
@@ -297,7 +454,15 @@ namespace BeamBeat.Spike
             faces?.Release();
             texFace?.Release();
             acc?.Release();
-            accum?.Release();
+            accumS?.Release();
+            accumD?.Release();
+            momS?.Release();
+            momD?.Release();
+            tiles?.Release();
+            tileMom?.Release();
+            staticOut?.Release();
+            if (tileR != null) tileR.Release();
+            if (pyramid != null) foreach (RenderTexture rt in pyramid) rt.Release();
             if (LightTex != null) LightTex.Release();
         }
     }
