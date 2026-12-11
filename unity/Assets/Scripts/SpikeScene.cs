@@ -43,6 +43,7 @@ namespace BeamBeat.Spike
         private int frames;
         private double cpuSum;
         private double mainSum;
+        private double waitSum;
         private double renderSum;
         private double gpuSum;
         private int gpuSamples;
@@ -399,8 +400,10 @@ namespace BeamBeat.Spike
             if (FrameTimingManager.GetLatestTimings(1, timings) > 0)
             {
                 cpuSum += timings[0].cpuFrameTime;
-                // cpuFrameTime включает ожидание vsync, поэтому работу потоков считаем отдельно
-                mainSum += timings[0].cpuMainThreadFrameTime - timings[0].cpuMainThreadPresentWaitTime;
+                // cpuFrameTime включает ожидание vsync, поэтому работу потоков считаем отдельно.
+                // Ожидание показа из главного потока не вычитаем: на Adreno оно больше самого времени потока, пишем его рядом.
+                mainSum += timings[0].cpuMainThreadFrameTime;
+                waitSum += timings[0].cpuMainThreadPresentWaitTime;
                 renderSum += timings[0].cpuRenderThreadFrameTime;
                 if (timings[0].gpuFrameTime > 0.0)
                 {
@@ -422,9 +425,9 @@ namespace BeamBeat.Spike
             int w = (int)(Screen.width * renderScale);
             int h = (int)(Screen.height * renderScale);
             string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1}}}",
+                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1},\"presentWaitMs\":{16:F2},\"v\":3 }}",
                 Time.realtimeSinceStartup, fps, frameMs, worstMs, cpu, gpu, w, h, mult,
-                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames);
+                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames, waitSum / frames);
             Debug.Log("BEAMBEAT STAT " + json);
             hudText = string.Format(CultureInfo.InvariantCulture,
                 "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU главный {6:F2} мс, рендер {10:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}",
@@ -435,6 +438,7 @@ namespace BeamBeat.Spike
             cpuSum = 0.0;
             camerasRendered = 0;
             mainSum = 0.0;
+            waitSum = 0.0;
             renderSum = 0.0;
             gpuSum = 0.0;
             gpuSamples = 0;
