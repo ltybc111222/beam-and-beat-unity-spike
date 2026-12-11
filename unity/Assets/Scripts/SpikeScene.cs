@@ -16,7 +16,8 @@ namespace BeamBeat.Spike
     ///   (имя активности: adb shell cmd package resolve-activity --brief org.beambeat.unityspike)
     ///   scale=0.7        доля родного разрешения (у веба «Среднее» — 0.7)
     ///   particles=16384  число пылинок
-    ///   mult=N           рисует сцену N раз за кадр (лишние камеры в текстуру): загружает GPU до упора
+    ///   mult=N           рисует сцену N раз за кадр (лишние камеры в текстуру, до 64): загружает GPU до упора;
+    ///                    в STAT поле camsPerFrame показывает, сколько камер конвейер отрисовал на самом деле
     ///   off=a,b          выключает: particles, mirror, water, hero, bloom, shadows
     ///   hud=0            без надписей
     /// Статистика раз в 5 секунд уходит в logcat строкой «BEAMBEAT STAT {json}».
@@ -29,6 +30,8 @@ namespace BeamBeat.Spike
         private readonly HashSet<string> off = new HashSet<string>();
         private readonly FrameTiming[] timings = new FrameTiming[1];
         private Camera mainCamera;
+        private RenderTexture loadTarget;
+        private int camerasRendered;
         private Light torch;
         private float torchBase;
         private float renderScale = 0.7f;
@@ -69,6 +72,22 @@ namespace BeamBeat.Spike
             Build(data);
         }
 
+        private void OnEnable()
+        {
+            RenderPipelineManager.endCameraRendering += CountCamera;
+        }
+
+        private void OnDisable()
+        {
+            RenderPipelineManager.endCameraRendering -= CountCamera;
+        }
+
+        /// <summary>сколько камер конвейер действительно отрисовал: проверка, что mult добавляет работу</summary>
+        private void CountCamera(ScriptableRenderContext context, Camera camera)
+        {
+            camerasRendered++;
+        }
+
         // ---- параметры ----
 
         private void ReadArgs()
@@ -95,7 +114,7 @@ namespace BeamBeat.Spike
                 if (eq > 0) args[pair.Substring(0, eq)] = pair.Substring(eq + 1);
             }
             renderScale = Mathf.Clamp(ArgFloat("scale", 0.7f), 0.25f, 1f);
-            mult = Mathf.Clamp((int)ArgFloat("mult", 1f), 1, 8);
+            mult = Mathf.Clamp((int)ArgFloat("mult", 1f), 1, 64);
             particleCount = Mathf.Clamp((int)ArgFloat("particles", 16384f), 0, 262144);
             hud = ArgFloat("hud", 1f) > 0.5f;
             if (args.TryGetValue("off", out string list))
@@ -357,7 +376,9 @@ namespace BeamBeat.Spike
             cam.depth = mainCamera.depth - 1;
             int w = Mathf.Max(64, (int)(Screen.width * renderScale));
             int h = Mathf.Max(64, (int)(Screen.height * renderScale));
-            cam.targetTexture = new RenderTexture(w, h, 24, RenderTextureFormat.DefaultHDR) { name = "LoadRT" + index };
+            // одна текстура на все лишние камеры: они рисуют по очереди, а память не растёт с mult
+            if (loadTarget == null) loadTarget = new RenderTexture(w, h, 24, RenderTextureFormat.DefaultHDR) { name = "LoadRT" };
+            cam.targetTexture = loadTarget;
             UniversalAdditionalCameraData d = cam.GetUniversalAdditionalCameraData();
             d.renderPostProcessing = !off.Contains("bloom");
             d.renderShadows = !off.Contains("shadows");
@@ -401,9 +422,9 @@ namespace BeamBeat.Spike
             int w = (int)(Screen.width * renderScale);
             int h = (int)(Screen.height * renderScale);
             string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2}}}",
+                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1}}}",
                 Time.realtimeSinceStartup, fps, frameMs, worstMs, cpu, gpu, w, h, mult,
-                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender);
+                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames);
             Debug.Log("BEAMBEAT STAT " + json);
             hudText = string.Format(CultureInfo.InvariantCulture,
                 "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU главный {6:F2} мс, рендер {10:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}",
@@ -412,6 +433,7 @@ namespace BeamBeat.Spike
             statT = 0f;
             frames = 0;
             cpuSum = 0.0;
+            camerasRendered = 0;
             mainSum = 0.0;
             renderSum = 0.0;
             gpuSum = 0.0;
