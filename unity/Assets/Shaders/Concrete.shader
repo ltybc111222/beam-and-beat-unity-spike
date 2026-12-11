@@ -100,12 +100,29 @@ Shader "BeamBeat/Concrete"
             // гряды от опалубки и канавка шва заливки
             float ReliefHeight(float u, float v, bool vertical)
             {
-                if (!vertical) return 0.55 * VNoise(float2(u, v) * 2.6) + 0.45 * VNoise(float2(u, v) * 0.7 + float2(5.1, 2.3));
+                if (!vertical)
+                {
+                    return 0.55 * VNoise(float2(u, v) * 2.6) + 0.45 * VNoise(float2(u, v) * 0.7 + float2(5.1, 2.3))
+                        + 0.1 * VNoise(float2(u, v) * 16.0);
+                }
                 float grain = VNoise(float2(u * 4.5, v * 4.5));
                 float ridge = VNoise(float2(u * 1.6, v * 0.3 + 4.0));
                 float lift = frac(v / 1.5);
                 float groove = 1.0 - smoothstep(0.0, 0.05, lift) * smoothstep(1.0, 0.95, lift);
-                return 0.45 * grain + 0.9 * ridge - 0.3 * groove;
+                float pores = VNoise(float2(u * 16.0, v * 16.0) + float2(3.7, 8.1));
+                return 0.45 * grain + 0.9 * ridge - 0.3 * groove + 0.12 * pores;
+            }
+
+            // мелкое зерно цвета в координатах грани (2–8 см): заполнители, поры, пыль. Гаснет вдали, иначе рябит
+            float Grain(float3 p, float3 n)
+            {
+                bool vertical = abs(n.y) < 0.5;
+                float3 t = vertical ? normalize(float3(-n.z, 0.0, n.x)) : float3(1.0, 0.0, 0.0);
+                float3 b = cross(n, t);
+                float2 uv = float2(dot(p, t), dot(p, b));
+                float fine = VNoise(uv * 38.0 + float2(7.1, 3.3));
+                float mid = VNoise(uv * 13.0 + float2(1.7, 9.2));
+                return lerp(0.86, 1.08, fine) * lerp(0.92, 1.05, mid);
             }
 
             // нормаль по конечным разностям высоты: без ddx/ddy, поэтому одинаково на всех GPU
@@ -141,10 +158,13 @@ Shader "BeamBeat/Concrete"
                     surfaceData.albedo *= MonolithTone(p, n);
                 #endif
 
+                float dist = distance(p, GetCameraPositionWS());
+                float near = 1.0 - smoothstep(12.0, 35.0, dist);
+                surfaceData.albedo *= lerp(1.0, Grain(p, n), near);
                 if (_BumpScale > 0.0)
                 {
-                    float fade = 1.0 - smoothstep(_Parallax * 0.35, _Parallax, distance(p, GetCameraPositionWS()));
-                    if (fade > 0.0) inputData.normalWS = ReliefNormal(p, n, 0.06 * _BumpScale * fade);
+                    float fade = 1.0 - smoothstep(_Parallax * 0.35, _Parallax, dist);
+                    if (fade > 0.0) inputData.normalWS = ReliefNormal(p, n, 0.08 * _BumpScale * fade);
                 }
 
                 half4 color = UniversalFragmentPBR(inputData, surfaceData);

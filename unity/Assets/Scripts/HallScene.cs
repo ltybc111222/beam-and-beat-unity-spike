@@ -25,13 +25,19 @@ namespace BeamBeat.Spike
     public sealed class HallScene : MonoBehaviour
     {
         private const float Speed = 1.6f;
-        private const int PhotonDensity = 8;
-        private const int PhotonCount = 65536;
+        /// <summary>
+        /// текселей атласа света на метр: вдвое плотнее «Среднего» у веба. При 8 пятна света в зале 30 м
+        /// получались ватными; фотонов вдвое больше, чтобы шум на тексель не вырос сильнее чем вдвое
+        /// </summary>
+        private const int PhotonDensity = 16;
+        private const int PhotonCount = 131072;
         /// <summary>встроенный слой Water: вода не видит саму себя в отражении</summary>
         private const int WaterLayer = 4;
         private const float StatPeriod = 5f;
         private static readonly float[] HeroFracs = { 6f, 7f, 8f };
         private static readonly float[] CamHeights = { 1.6f, 2.2f, 3.0f };
+        /// <summary>доля родного разрешения; ниже 1 кадр растягивает FSR 1.0 с повышением резкости</summary>
+        private static readonly float[] Scales = { 0.7f, 0.85f, 1f };
 
         private readonly List<Renderer> ceiling = new List<Renderer>();
         private readonly List<Material> concrete = new List<Material>();
@@ -54,6 +60,7 @@ namespace BeamBeat.Spike
 
         private int heroFrac = 1;
         private int camHeight = 1;
+        private int scale = 1;
         private bool relief = true;
         private float ceilingAt = -1f;
         private bool ceilingShown = true;
@@ -76,6 +83,7 @@ namespace BeamBeat.Spike
         {
             Application.runInBackground = true;
             Application.targetFrameRate = 60;
+            ApplyScale();
             QualitySettings.vSyncCount = 0;
             Screen.sleepTimeout = SleepTimeout.NeverSleep;
 
@@ -88,6 +96,20 @@ namespace BeamBeat.Spike
             }
             data = JsonUtility.FromJson<SpikeData>(json.text);
             Build();
+        }
+
+        /// <summary>
+        /// Разрешение кадра. При 70 % без апскейлера картинка мылилась: растяжение билинейное. FSR 1.0 (EASU + RCAS)
+        /// держит края и добавляет резкость, стоит доли миллисекунды.
+        /// </summary>
+        private void ApplyScale()
+        {
+            UniversalRenderPipelineAsset urp = UniversalRenderPipeline.asset;
+            if (urp == null) return;
+            urp.renderScale = Scales[scale];
+            urp.upscalingFilter = UpscalingFilterSelection.FSR;
+            urp.fsrOverrideSharpness = true;
+            urp.fsrSharpness = 0.9f;
         }
 
         private static Material Mat(string name)
@@ -524,9 +546,10 @@ namespace BeamBeat.Spike
             if (Time.realtimeSinceStartup % StatPeriod < statT)
             {
                 Debug.Log(string.Format(CultureInfo.InvariantCulture,
-                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6}}}",
+                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6},\"scale\":{7},\"lightSettled\":{8}}}",
                     fps, gpu, cams.Plan ? "true" : "false", HeroFracs[heroFrac], CamHeights[camHeight],
-                    relief ? "true" : "false", reflection != null && reflection.On ? "true" : "false"));
+                    relief ? "true" : "false", reflection != null && reflection.On ? "true" : "false", Scales[scale],
+                    photons != null && photons.Settled ? "true" : "false"));
             }
             statT = 0f;
             frames = 0;
@@ -589,6 +612,12 @@ namespace BeamBeat.Spike
             if (reflection != null && GUI.Button(new Rect(x, y, w, h), reflection.On ? "Отражение: да" : "Отражение: нет", button))
             {
                 reflection.On = !reflection.On;
+            }
+            y += step;
+            if (GUI.Button(new Rect(x, y, w, h), "Разрешение " + Mathf.RoundToInt(Scales[scale] * 100f) + " %", button))
+            {
+                scale = (scale + 1) % Scales.Length;
+                ApplyScale();
             }
 
             if (disc != null && (stickFinger >= 0 || stickMouse))
