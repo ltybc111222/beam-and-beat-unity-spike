@@ -21,9 +21,16 @@ namespace BeamBeat.Spike
         public const int FlushFrames = 15;
         public const int AverageFrames = 60;
         public const int SettleFrames = FlushFrames + AverageFrames;
-        /// <summary>Unity: цвет = альбедо × яркость источника × cos/d², яркость = мощность × 0,2. У веба сила света
-        /// мощность/4π, поэтому освещённость фотонов в единицах веба умножаем на 0,2 × 4π</summary>
-        private const float EmissionScale = 0.2f * 4f * Mathf.PI;
+        /// <summary>
+        /// Экспозиция как у веба. Веб: цвет = альбедо × E / π, где E прямого света = мощность/4π × cos/d², и
+        /// тонмаппер, который поднимает средние тона примерно в полтора раза; у Unity тонмаппер Neutral их не
+        /// поднимает, поэтому полтора заложено сюда.
+        /// </summary>
+        private const float Exposure = 1.5f;
+        /// <summary>яркость источника Unity на ватт мощности: URP считает цвет = альбедо × яркость × cos/d²</summary>
+        public const float IntensityPerWatt = Exposure / (4f * Mathf.PI * Mathf.PI);
+        /// <summary>множитель карты света (освещённость в единицах веба) для карты свечения</summary>
+        private const float EmissionScale = Exposure / Mathf.PI;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct FaceGpu

@@ -72,6 +72,8 @@ namespace BeamBeat.Spike
         private void Awake()
         {
             ReadArgs();
+            // без этого настольная сборка встаёт на паузу, как только окно теряет фокус: ни кадров, ни статистики
+            Application.runInBackground = true;
             Application.targetFrameRate = frameCap > 0 ? frameCap : -1;
             QualitySettings.vSyncCount = 0;
             Screen.sleepTimeout = SleepTimeout.NeverSleep;
@@ -190,7 +192,8 @@ namespace BeamBeat.Spike
             bool shadows = !off.Contains("shadows");
 
             RenderSettings.ambientMode = AmbientMode.Flat;
-            RenderSettings.ambientLight = new Color(0.035f, 0.035f, 0.045f);
+            // ровная подсветка стоит только вместо фотонов: с фотонами отражённый свет настоящий, как у веба
+            RenderSettings.ambientLight = Color.black;
 
             // камера сверху с наклоном: комната 8×12 м целиком в портретном кадре
             var camGo = new GameObject("Camera");
@@ -221,6 +224,7 @@ namespace BeamBeat.Spike
                 else if (!SystemInfo.supportsComputeShaders) Debug.LogError("BEAMBEAT ERROR устройство не умеет compute-шейдеры: фотоны выключены");
                 else photons = new SpikePhotons(cs, data, PhotonDensity, photonCount, photonBounces, 1, photonSettle);
             }
+            if (photons == null) RenderSettings.ambientLight = new Color(0.007f, 0.007f, 0.009f);
 
             Transform mirror = null;
             for (int pi = 0; pi < data.prims.Length; pi++)
@@ -243,7 +247,7 @@ namespace BeamBeat.Spike
                     m.SetColor("_EmissionColor", Color.white);
                     m.EnableKeyword("_EMISSION");
                 }
-                if (isEmissive) m.SetColor("_EmissionColor", new Color(0.7f, 1.6f, 2.0f) * 2f);
+                if (isEmissive) m.SetColor("_EmissionColor", new Color(0.45f, 1.2f, 1.5f));
                 if (p.mat == 2)
                 {
                     m.SetFloat("_Metallic", 1f);
@@ -262,8 +266,9 @@ namespace BeamBeat.Spike
                 go.transform.position = P(l.pos);
                 Light light = go.AddComponent<Light>();
                 light.type = LightType.Point;
-                light.color = C(l.color);
-                light.intensity = l.power * 0.2f;
+                // цвет источника Unity тоже считает заданным в sRGB: .gamma возвращает линейный цвет стенда
+                light.color = C(l.color).gamma;
+                light.intensity = l.power * SpikePhotons.IntensityPerWatt;
                 light.range = 16f;
                 light.shadows = shadows ? LightShadows.Soft : LightShadows.None;
                 light.shadowBias = 0.05f;
@@ -364,7 +369,7 @@ namespace BeamBeat.Spike
             MeshRenderer fr = flame.GetComponent<MeshRenderer>();
             fr.sharedMaterial = emissive;
             fr.material.SetColor("_BaseColor", new Color(1f, 0.62f, 0.25f));
-            fr.material.SetColor("_EmissionColor", new Color(1f, 0.62f, 0.25f) * 6f);
+            fr.material.SetColor("_EmissionColor", new Color(1f, 0.62f, 0.25f) * 3f);
             fr.shadowCastingMode = ShadowCastingMode.Off;
         }
 
@@ -398,7 +403,7 @@ namespace BeamBeat.Spike
             main.startLifetime = 20f;
             main.startSpeed = 0.02f;
             main.startSize = 0.014f;
-            main.startColor = new Color(1f, 0.85f, 0.6f, 0.12f);
+            main.startColor = new Color(1f, 0.85f, 0.6f, 0.04f);
             main.maxParticles = particleCount;
             main.simulationSpace = ParticleSystemSimulationSpace.World;
             ParticleSystem.EmissionModule emission = ps.emission;
@@ -546,7 +551,7 @@ namespace BeamBeat.Spike
             int w = (int)(Screen.width * renderScale);
             int h = (int)(Screen.height * renderScale);
             string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1},\"presentWaitMs\":{16:F2},\"photons\":{17},\"atlas\":\"{18}\",\"lightSettled\":{19},\"settle\":{20},\"v\":4 }}",
+                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1},\"presentWaitMs\":{16:F2},\"photons\":{17},\"atlas\":\"{18}\",\"lightSettled\":{19},\"settle\":{20},\"v\":5 }}",
                 Time.realtimeSinceStartup, fps, frameMs, worstMs, cpu, gpu, w, h, mult,
                 off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames, waitSum / frames,
                 photons != null ? photons.Photons : 0, photons != null ? photons.AtlasW + "x" + photons.AtlasH : "", photons != null && photons.Settled ? "true" : "false", photonSettle ? "true" : "false");

@@ -265,6 +265,7 @@ namespace BeamBeat.Spike.EditorTools
             PlayerSettings.colorSpace = ColorSpace.Linear;
             PlayerSettings.enableFrameTimingStats = true;
             PlayerSettings.SplashScreen.show = false;
+            PlayerSettings.runInBackground = true;
             EditorUserBuildSettings.development = false;
         }
 
