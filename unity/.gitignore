@@ -1,0 +1,16 @@
+# всё, что Unity создаёт сам; исходники спайка — только код, манифест пакетов и room.json
+/Library/
+/Temp/
+/Logs/
+/obj/
+/build/
+/UserSettings/
+/Assets/Settings/
+/Assets/Spike.unity
+/Assets/Resources/Spike/*.mat
+*.meta
+*.csproj
+*.sln
+*.apk
+*.aab
+*.keystore

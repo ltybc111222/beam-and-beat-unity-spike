@@ -1,0 +1,78 @@
+# Сборка Unity-половины спайка (каталог unity/) в APK. Редактора Unity локально нет,
+# поэтому собирает GameCI. Нужны секреты репозитория UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD.
+name: Unity-спайк
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'unity/**'
+      - '.github/workflows/unity-spike.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unity-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: APK для Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HAS_LICENSE: ${{ secrets.UNITY_LICENSE != '' && secrets.UNITY_EMAIL != '' && secrets.UNITY_PASSWORD != '' }}
+    steps:
+      - name: Проверка секретов
+        run: |
+          if [ "$HAS_LICENSE" != "true" ]; then
+            echo "::error::Нет секретов UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD. Сборка не запускается, чтобы не тратить попытки активации."
+            exit 1
+          fi
+
+      # образ редактора с Android весит около 9 ГБ, на стандартной машине без очистки не хватает диска
+      - name: Освободить диск
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Сборка APK
+        uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00 # v4.8.2
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: unity
+          targetPlatform: Android
+          unityVersion: 6000.3.28f1
+          buildMethod: BeamBeat.Spike.EditorTools.SpikeBuild.Android
+          buildName: Android
+          androidExportType: androidPackage
+          versioning: None
+          allowDirtyBuild: true
+
+      - name: Размер сборки
+        if: always()
+        run: |
+          ls -la build/Android 2>/dev/null || echo "каталога build/Android нет"
+          find build -name '*.apk' -exec du -h {} \; 2>/dev/null || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: beambeat-unity-spike-apk
+          path: build/Android/*.apk
+          if-no-files-found: error
+          retention-days: 14
