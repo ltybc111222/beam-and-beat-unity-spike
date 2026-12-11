@@ -9,7 +9,8 @@ namespace BeamBeat.Spike
 {
     /// <summary>
     /// Unity-половина сравнения фазы 0: та же мини-сцена, что в web/, собранная кодом из room.json
-    /// на штатном URP. Ничего самописного в рендере: Lit, точечные источники с тенями, Bloom, ParticleSystem.
+    /// на штатном URP. Рендер штатный: Lit, точечные источники с тенями, Bloom, ParticleSystem. Самописное одно:
+    /// свет фотонами (SpikePhotons + Photons.compute, перенос из веба), его карту Lit читает как карту свечения.
     ///
     /// Параметры запуска (как у веб-стенда):
     ///   adb shell am start -n org.beambeat.unityspike/АКТИВНОСТЬ --es params "scale=0.7&amp;mult=1"
@@ -18,13 +19,23 @@ namespace BeamBeat.Spike
     ///   particles=16384  число пылинок
     ///   mult=N           рисует сцену N раз за кадр (лишние камеры в текстуру, до 64): загружает GPU до упора;
     ///                    в STAT поле camsPerFrame показывает, сколько камер конвейер отрисовал на самом деле
-    ///   off=a,b          выключает: particles, mirror, water, hero, bloom, shadows
+    ///   off=a,b          выключает: particles, mirror, water, hero, bloom, shadows, photons
+    ///   photons=65536    фотонов на кадр от факела (от кристалла вдвое меньше), как «Среднее» у веба
+    ///   bounces=1        диффузных отскоков
+    ///   settle=0         считать свет каждый кадр, даже когда сцена стоит (цена фотонов в движении);
+    ///                    по умолчанию карта сходится за 75 кадров и дальше не считается, как у веба
     ///   hud=0            без надписей
-    /// Статистика раз в 5 секунд уходит в logcat строкой «BEAMBEAT STAT {json}».
+    ///   cap=0            не ограничивать 60 кадрами (только настольная сборка): fps показывает цену кадра
+    ///   shot=N           на N-й секунде сохранить снимок экрана (путь уходит в журнал строкой BEAMBEAT SHOT)
+    ///   quit=N           на N-й секунде закрыться
+    /// На Mac те же параметры идут аргументом: ./BeamBeat -params "scale=0.7&amp;shot=8&amp;quit=10".
+    /// Статистика раз в 5 секунд уходит в журнал (logcat или Player.log) строкой «BEAMBEAT STAT {json}».
     /// </summary>
     public sealed class SpikeScene : MonoBehaviour
     {
         private const float StatPeriod = 5f;
+        /// <summary>текселей атласа света на метр: как «Среднее» у веба</summary>
+        private const int PhotonDensity = 8;
 
         private readonly Dictionary<string, string> args = new Dictionary<string, string>();
         private readonly HashSet<string> off = new HashSet<string>();
@@ -38,6 +49,13 @@ namespace BeamBeat.Spike
         private int mult = 1;
         private int particleCount = 16384;
         private bool hud = true;
+        private SpikePhotons photons;
+        private int photonCount = 65536;
+        private int photonBounces = 1;
+        private bool photonSettle = true;
+        private int frameCap = 60;
+        private float shotAt = -1f;
+        private float quitAt = -1f;
 
         private float statT;
         private int frames;
@@ -54,7 +72,7 @@ namespace BeamBeat.Spike
         private void Awake()
         {
             ReadArgs();
-            Application.targetFrameRate = 60;
+            Application.targetFrameRate = frameCap > 0 ? frameCap : -1;
             QualitySettings.vSyncCount = 0;
             Screen.sleepTimeout = SleepTimeout.NeverSleep;
 
@@ -108,6 +126,13 @@ namespace BeamBeat.Spike
             {
                 Debug.LogWarning("BEAMBEAT параметры запуска не прочитаны: " + e.Message);
             }
+#else
+            // настольная сборка: параметры идут аргументом командной строки -params "a=1&b=2"
+            string[] cmd = Environment.GetCommandLineArgs();
+            for (int i = 0; i < cmd.Length - 1; i++)
+            {
+                if (cmd[i] == "-params") raw = cmd[i + 1];
+            }
 #endif
             foreach (string pair in raw.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -118,6 +143,12 @@ namespace BeamBeat.Spike
             mult = Mathf.Clamp((int)ArgFloat("mult", 1f), 1, 64);
             particleCount = Mathf.Clamp((int)ArgFloat("particles", 16384f), 0, 262144);
             hud = ArgFloat("hud", 1f) > 0.5f;
+            photonCount = Mathf.Clamp((int)ArgFloat("photons", 65536f), 0, 1 << 20);
+            photonBounces = Mathf.Clamp((int)ArgFloat("bounces", 1f), 0, 3);
+            photonSettle = ArgFloat("settle", 1f) > 0.5f;
+            frameCap = Mathf.Clamp((int)ArgFloat("cap", 60f), 0, 240);
+            shotAt = ArgFloat("shot", -1f);
+            quitAt = ArgFloat("quit", -1f);
             if (args.TryGetValue("off", out string list))
             {
                 foreach (string name in list.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) off.Add(name.Trim());
@@ -181,16 +212,37 @@ namespace BeamBeat.Spike
             camData.renderPostProcessing = true;
             camData.renderShadows = shadows;
 
-            Transform mirror = null;
-            foreach (PrimData p in data.prims)
+            Material litPhoton = null;
+            if (!off.Contains("photons") && photonCount > 0)
             {
+                ComputeShader cs = Resources.Load<ComputeShader>("Spike/Photons");
+                litPhoton = Mat("LitPhoton");
+                if (cs == null || litPhoton == null) Debug.LogError("BEAMBEAT ERROR нет Resources/Spike/Photons.compute или материала LitPhoton: фотоны выключены");
+                else if (!SystemInfo.supportsComputeShaders) Debug.LogError("BEAMBEAT ERROR устройство не умеет compute-шейдеры: фотоны выключены");
+                else photons = new SpikePhotons(cs, data, PhotonDensity, photonCount, photonBounces, 1, photonSettle);
+            }
+
+            Transform mirror = null;
+            for (int pi = 0; pi < data.prims.Length; pi++)
+            {
+                PrimData p = data.prims[pi];
                 if (p.hidden) continue;
                 bool isEmissive = p.mat == 1 || (p.mat == 4 && data.lit);
                 bool isGlass = p.mat == 3;
-                Material src = isEmissive ? emissive : isGlass ? glass : lit;
-                GameObject go = Box(string.IsNullOrEmpty(p.name) ? "box" : p.name, P(p.c), P(p.az), P(p.ay), p.h, src);
+                bool atlas = photons != null && !isEmissive && !isGlass;
+                Material src = isEmissive ? emissive : isGlass ? glass : atlas ? litPhoton : lit;
+                string boxName = string.IsNullOrEmpty(p.name) ? "box" : p.name;
+                GameObject go = atlas ? AtlasBox(boxName, pi, p, src) : Box(boxName, P(p.c), P(p.az), P(p.ay), p.h, src);
                 Material m = go.GetComponent<MeshRenderer>().material;
-                m.SetColor("_BaseColor", C(p.alb, isGlass ? 0.25f : 1f));
+                // цвета сцены линейные, а Unity считает цвет материала заданным в sRGB и сам переводит его в линейный:
+                // без .gamma поверхности выходили темнее, чем у веба, и не сходились с отсветом фотонов
+                m.SetColor("_BaseColor", C(p.alb, isGlass ? 0.25f : 1f).gamma);
+                if (atlas)
+                {
+                    m.SetTexture("_EmissionMap", photons.LightTex);
+                    m.SetColor("_EmissionColor", Color.white);
+                    m.EnableKeyword("_EMISSION");
+                }
                 if (isEmissive) m.SetColor("_EmissionColor", new Color(0.7f, 1.6f, 2.0f) * 2f);
                 if (p.mat == 2)
                 {
@@ -231,6 +283,53 @@ namespace BeamBeat.Spike
             if (!off.Contains("bloom")) BuildPost();
             else camData.renderPostProcessing = false;
             for (int i = 1; i < mult; i++) BuildLoadCamera(i);
+        }
+
+        /// <summary>
+        /// Коробка с uv в атласе света: у каждой грани свой прямоугольник, как в сетке комнаты у веба (roomMesh.ts).
+        /// Вершины в местных координатах куба со стороной 1. Местная ось X смотрит против оси ax стенда: так
+        /// LookRotation достраивает правую тройку после зеркала по Z, поэтому первая координата со знаком минус.
+        /// </summary>
+        private GameObject AtlasBox(string name, int prim, PrimData p, Material m)
+        {
+            var verts = new Vector3[24];
+            var normals = new Vector3[24];
+            var uvs = new Vector2[24];
+            var tris = new int[36];
+            var q = new float[3];
+            var nl = new float[3];
+            for (int f = 0; f < 6; f++)
+            {
+                int k = f >> 1, u = SpikePhotons.UAxis(k), v = SpikePhotons.VAxis(k);
+                float sg = f % 2 == 0 ? 1f : -1f;
+                nl[0] = nl[1] = nl[2] = 0f;
+                nl[k] = sg;
+                var normal = new Vector3(-nl[0], nl[1], nl[2]);
+                for (int c = 0; c < 4; c++)
+                {
+                    float cu = c == 1 || c == 2 ? 1f : 0f, cv = c >= 2 ? 1f : 0f;
+                    q[k] = sg * 0.5f;
+                    q[u] = cu - 0.5f;
+                    q[v] = cv - 0.5f;
+                    verts[f * 4 + c] = new Vector3(-q[0], q[1], q[2]);
+                    normals[f * 4 + c] = normal;
+                    uvs[f * 4 + c] = photons.FaceUv(prim, f, cu, cv);
+                }
+                // лицевая сторона у Unity: (b − a) × (c − a) смотрит по нормали
+                int a0 = f * 4;
+                bool keep = Vector3.Dot(Vector3.Cross(verts[a0 + 1] - verts[a0], verts[a0 + 2] - verts[a0]), normal) > 0f;
+                int[] order = keep ? new[] { 0, 1, 2, 0, 2, 3 } : new[] { 0, 2, 1, 0, 3, 2 };
+                for (int i = 0; i < 6; i++) tris[f * 6 + i] = a0 + order[i];
+            }
+            var mesh = new Mesh { name = name + "-atlas", vertices = verts, normals = normals, uv = uvs, triangles = tris };
+            mesh.RecalculateBounds();
+
+            var go = new GameObject(name);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            go.AddComponent<MeshRenderer>().sharedMaterial = m;
+            go.transform.SetPositionAndRotation(P(p.c), Quaternion.LookRotation(P(p.az), P(p.ay)));
+            go.transform.localScale = new Vector3(p.h[0], p.h[1], p.h[2]) * 2f;
+            return go;
         }
 
         private static GameObject Box(string name, Vector3 c, Vector3 forward, Vector3 up, float[] h, Material m)
@@ -396,6 +495,28 @@ namespace BeamBeat.Spike
                 torch.intensity = torchBase * (0.92f + 0.05f * Mathf.Sin(t * 11f) + 0.03f * Mathf.Sin(t * 23.7f));
             }
 
+            // свет фотонами: вместе с mult повторяется и он, как у веба, где кадр целиком рисуется N раз
+            if (photons != null) photons.Run(mult);
+
+            float now = Time.realtimeSinceStartup;
+            if (shotAt >= 0f && now >= shotAt)
+            {
+                shotAt = -1f;
+                string path = System.IO.Path.Combine(Application.persistentDataPath, "shot.png");
+#if UNITY_ANDROID && !UNITY_EDITOR
+                // на Android имя файла само дописывается к каталогу данных приложения
+                ScreenCapture.CaptureScreenshot("shot.png");
+#else
+                ScreenCapture.CaptureScreenshot(path);
+#endif
+                Debug.Log("BEAMBEAT SHOT " + path);
+            }
+            if (quitAt >= 0f && now >= quitAt)
+            {
+                quitAt = -1f;
+                Application.Quit();
+            }
+
             FrameTimingManager.CaptureFrameTimings();
             if (FrameTimingManager.GetLatestTimings(1, timings) > 0)
             {
@@ -425,14 +546,16 @@ namespace BeamBeat.Spike
             int w = (int)(Screen.width * renderScale);
             int h = (int)(Screen.height * renderScale);
             string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1},\"presentWaitMs\":{16:F2},\"v\":3 }}",
+                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2},\"camsPerFrame\":{15:F1},\"presentWaitMs\":{16:F2},\"photons\":{17},\"atlas\":\"{18}\",\"lightSettled\":{19},\"settle\":{20},\"v\":4 }}",
                 Time.realtimeSinceStartup, fps, frameMs, worstMs, cpu, gpu, w, h, mult,
-                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames, waitSum / frames);
+                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender, (float)camerasRendered / frames, waitSum / frames,
+                photons != null ? photons.Photons : 0, photons != null ? photons.AtlasW + "x" + photons.AtlasH : "", photons != null && photons.Settled ? "true" : "false", photonSettle ? "true" : "false");
             Debug.Log("BEAMBEAT STAT " + json);
             hudText = string.Format(CultureInfo.InvariantCulture,
-                "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU главный {6:F2} мс, рендер {10:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}",
+                "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU главный {6:F2} мс, рендер {10:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}\nфотонов {11}K{12}",
                 w, h, mult, fps, frameMs, worstMs, cpuMain, gpu >= 0 ? gpu.ToString("F2", CultureInfo.InvariantCulture) + " мс" : "нет данных",
-                (off.Contains("particles") ? 0 : particleCount) >> 10, off.Count > 0 ? string.Join(", ", off) : "ничего", cpuRender);
+                (off.Contains("particles") ? 0 : particleCount) >> 10, off.Count > 0 ? string.Join(", ", off) : "ничего", cpuRender,
+                photons != null ? photons.Photons >> 10 : 0, photons == null ? "" : photons.Settled ? " · свет сошёлся, не считается" : " · свет считается");
             statT = 0f;
             frames = 0;
             cpuSum = 0.0;
@@ -443,6 +566,11 @@ namespace BeamBeat.Spike
             gpuSum = 0.0;
             gpuSamples = 0;
             worstMs = 0f;
+        }
+
+        private void OnDestroy()
+        {
+            photons?.Dispose();
         }
 
         private void OnGUI()

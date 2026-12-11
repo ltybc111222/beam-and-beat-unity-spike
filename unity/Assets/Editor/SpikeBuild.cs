@@ -4,6 +4,7 @@ using System.Reflection;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
+using UnityEditor.Rendering;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -13,7 +14,7 @@ namespace BeamBeat.Spike.EditorTools
 {
     /// <summary>
     /// Сборка Unity-половины спайка без редактора: всё, что обычно настраивают мышкой (конвейер URP, материалы,
-    /// сцена, настройки Android), создаётся здесь кодом. Запускает GitHub Actions (GameCI):
+    /// сцена, настройки Android и macOS), создаётся здесь кодом. Запускает GitHub Actions (GameCI):
     ///   -executeMethod BeamBeat.Spike.EditorTools.SpikeBuild.Android -customBuildPath build/Android/Android.apk
     /// Проект писался без редактора под рукой, поэтому всё, в чём нет уверенности, сделано через поиск по имени
     /// с предупреждением в журнале, а не через прямой вызов: опечатка в имени не ломает компиляцию.
@@ -24,8 +25,23 @@ namespace BeamBeat.Spike.EditorTools
         private const string ResourcesDir = "Assets/Resources/Spike";
         private const string ScenePath = "Assets/Spike.unity";
         private const string UrpPackage = "Packages/com.unity.render-pipelines.universal";
+        private const string PhotonsPath = ResourcesDir + "/Photons.compute";
 
         public static void Android()
+        {
+            Build(BuildTarget.Android, BuildTargetGroup.Android, "build/Android/Android.apk", ".apk", ConfigureAndroid);
+        }
+
+        /// <summary>
+        /// Настольная сборка под macOS: посмотреть сцену и снять цифры на Mac без установки редактора.
+        ///   -executeMethod BeamBeat.Spike.EditorTools.SpikeBuild.Mac -customBuildPath build/StandaloneOSX/StandaloneOSX.app
+        /// </summary>
+        public static void Mac()
+        {
+            Build(BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "build/StandaloneOSX/StandaloneOSX.app", ".app", ConfigureMac);
+        }
+
+        private static void Build(BuildTarget target, BuildTargetGroup group, string fallbackPath, string extension, Action configurePlayer)
         {
             try
             {
@@ -35,32 +51,59 @@ namespace BeamBeat.Spike.EditorTools
 
                 ConfigurePipeline();
                 CreateMaterials();
+                CheckComputeShader("перед сборкой");
                 CreateScene();
-                ConfigurePlayer();
+                ConfigureCommon();
+                configurePlayer();
                 AssetDatabase.SaveAssets();
 
-                string output = Arg("-customBuildPath") ?? "build/Android/Android.apk";
-                if (!output.EndsWith(".apk", StringComparison.OrdinalIgnoreCase)) output += ".apk";
+                string output = Arg("-customBuildPath") ?? fallbackPath;
+                if (!output.EndsWith(extension, StringComparison.OrdinalIgnoreCase)) output += extension;
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output)));
 
                 var options = new BuildPlayerOptions
                 {
                     scenes = new[] { ScenePath },
                     locationPathName = output,
-                    target = BuildTarget.Android,
-                    targetGroup = BuildTargetGroup.Android,
+                    target = target,
+                    targetGroup = group,
                     options = BuildOptions.None,
                 };
                 BuildReport report = BuildPipeline.BuildPlayer(options);
                 BuildSummary s = report.summary;
                 Debug.Log($"BEAMBEAT BUILD {s.result}: {s.outputPath}, {s.totalSize / (1024 * 1024)} МБ, {s.totalTime.TotalSeconds:F0} с, ошибок {s.totalErrors}");
-                if (s.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+                // ошибки перевода шейдера под графический API цели появляются только при сборке
+                bool shaderOk = CheckComputeShader("после сборки");
+                if (s.result != BuildResult.Succeeded || !shaderOk) EditorApplication.Exit(1);
             }
             catch (Exception e)
             {
                 Debug.LogError("BEAMBEAT BUILD упала: " + e);
                 EditorApplication.Exit(1);
             }
+        }
+
+        /// <summary>
+        /// Сборка с неисправным compute-шейдером проходит молча, а на устройстве просто нет света: проверяем сами.
+        /// Сообщения компилятора уходят в журнал строками «BEAMBEAT BUILD шейдер», ошибка роняет сборку.
+        /// </summary>
+        private static bool CheckComputeShader(string stage)
+        {
+            ComputeShader cs = AssetDatabase.LoadAssetAtPath<ComputeShader>(PhotonsPath);
+            if (cs == null) throw new InvalidOperationException("Нет compute-шейдера " + PhotonsPath);
+            bool ok = true;
+            if (InvokeStatic(typeof(ShaderUtil), "GetComputeShaderMessages", new object[] { cs }) is ShaderMessage[] messages)
+            {
+                foreach (ShaderMessage m in messages)
+                {
+                    bool error = m.severity == ShaderCompilerMessageSeverity.Error;
+                    Debug.Log($"BEAMBEAT BUILD шейдер {stage}: {(error ? "ОШИБКА" : "предупреждение")} [{m.platform}] строка {m.line}: {m.message}");
+                    if (error) ok = false;
+                }
+                Debug.Log($"BEAMBEAT BUILD шейдер {stage}: сообщений {messages.Length}, {(ok ? "ошибок нет" : "есть ошибки")}");
+            }
+            else Debug.LogWarning("BEAMBEAT BUILD сообщения compute-шейдера недоступны: проверка пропущена");
+            return ok;
         }
 
         private static string Arg(string name)
@@ -145,6 +188,14 @@ namespace BeamBeat.Spike.EditorTools
             opaque.SetFloat("_Smoothness", 0.15f);
             Save(opaque);
 
+            // стены и предметы со светом фотонов: карту свечения (атлас света) сцена подставляет при запуске
+            var photon = new Material(lit) { name = "LitPhoton" };
+            photon.SetFloat("_Smoothness", 0.15f);
+            photon.EnableKeyword("_EMISSION");
+            photon.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+            photon.SetColor("_EmissionColor", Color.white);
+            Save(photon);
+
             var emissive = new Material(lit) { name = "Emissive" };
             emissive.EnableKeyword("_EMISSION");
             emissive.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
@@ -207,23 +258,69 @@ namespace BeamBeat.Spike.EditorTools
             EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(ScenePath, true) };
         }
 
-        private static void ConfigurePlayer()
+        private static void ConfigureCommon()
         {
-            NamedBuildTarget android = NamedBuildTarget.Android;
             PlayerSettings.companyName = "BeamBeat";
             PlayerSettings.productName = "BeamBeat Unity Spike";
+            PlayerSettings.colorSpace = ColorSpace.Linear;
+            PlayerSettings.enableFrameTimingStats = true;
+            PlayerSettings.SplashScreen.show = false;
+            EditorUserBuildSettings.development = false;
+        }
+
+        private static void ConfigureAndroid()
+        {
+            NamedBuildTarget android = NamedBuildTarget.Android;
             PlayerSettings.SetApplicationIdentifier(android, "org.beambeat.unityspike");
             PlayerSettings.SetScriptingBackend(android, ScriptingImplementation.IL2CPP);
             PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
             PlayerSettings.Android.minSdkVersion = (AndroidSdkVersions)26; // числом: имена уровней в перечислении меняются между версиями Unity
             PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
             PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan });
-            PlayerSettings.colorSpace = ColorSpace.Linear;
             PlayerSettings.defaultInterfaceOrientation = UIOrientation.Portrait;
-            PlayerSettings.enableFrameTimingStats = true;
-            PlayerSettings.SplashScreen.show = false;
-            EditorUserBuildSettings.development = false;
             EditorUserBuildSettings.buildAppBundle = false;
+        }
+
+        private static void ConfigureMac()
+        {
+            NamedBuildTarget standalone = NamedBuildTarget.Standalone;
+            PlayerSettings.SetApplicationIdentifier(standalone, "org.beambeat.unityspike");
+            // сборка под macOS на Linux умеет только Mono; для сравнения цены кадра на GPU это не важно
+            PlayerSettings.SetScriptingBackend(standalone, ScriptingImplementation.Mono2x);
+            // окно в пропорциях телефона и такое, чтобы влезло в экран ноутбука: 360×780 точек, на Retina это
+            // 720×1560 пикселей, почти как 756×1689 у OnePlus при scale=0.7. Размер меняется и аргументами
+            // -screen-width / -screen-height
+            PlayerSettings.fullScreenMode = FullScreenMode.Windowed;
+            PlayerSettings.defaultScreenWidth = 360;
+            PlayerSettings.defaultScreenHeight = 780;
+            PlayerSettings.resizableWindow = true;
+            SetMacArchitecture("x64ARM64");
+        }
+
+        /// <summary>
+        /// Обе архитектуры, чтобы на Apple Silicon шёл родной код без Rosetta. Тип с настройкой живёт в модуле
+        /// macOS, которого нет в образе для Android, поэтому ищем его по имени; запасной путь — та же настройка строкой.
+        /// </summary>
+        private static void SetMacArchitecture(string value)
+        {
+            EditorUserBuildSettings.SetPlatformSettings("OSXUniversal", "Architecture", value);
+            foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type t = a.GetType("UnityEditor.OSXStandalone.UserBuildSettings", false);
+                PropertyInfo p = t?.GetProperty("architecture", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (p == null || !p.CanWrite) continue;
+                try
+                {
+                    p.SetValue(null, Enum.Parse(p.PropertyType, value, true));
+                    Debug.Log($"BEAMBEAT BUILD архитектура macOS: {p.GetValue(null)}");
+                    return;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("BEAMBEAT BUILD архитектура macOS не задана через модуль: " + (e.InnerException?.Message ?? e.Message));
+                }
+            }
+            Debug.LogWarning("BEAMBEAT BUILD модуль macOS не найден, архитектура задана строкой: " + EditorUserBuildSettings.GetPlatformSettings("OSXUniversal", "Architecture"));
         }
 
         // ---- помощники: всё по имени, чтобы опечатка дала предупреждение, а не ошибку компиляции ----

@@ -1,0 +1,286 @@
+// Фотоны для Unity-половины сравнения: перенос web/src/render/shaders/light.ts и common.ts один к одному.
+// Фотоны от источника летят по примитивам и оседают в атласе граней статики. Прямой свет в атлас не пишется:
+// его считает URP. Пишется отражённый свет и всё, что прошло через зеркало или линзу, то есть каустики.
+// Считается в правой системе координат стенда (Y вверх); Unity зеркалит только картинку.
+#pragma kernel Trace
+#pragma kernel Resolve
+#pragma kernel Blur
+
+// c.w — фокус линзы; h.w — 1 у оболочки; ax.w — форма (0 коробка, 1 эллипсоид);
+// alb.w — материал (0 диффузный, 1 светится, 2 зеркало, 3 линза, 4 кристалл)
+struct Prim { float4 c; float4 h; float4 ax; float4 ay; float4 alb; };
+// rect — x, y, w, h грани в атласе; info.x — текселей на м²; alb — цвет грани
+struct Face { int4 rect; float4 info; float4 alb; };
+
+StructuredBuffer<Prim> _Prims;
+StructuredBuffer<Face> _Faces;
+StructuredBuffer<int> _TexFace;
+RWStructuredBuffer<uint> _Acc;
+RWStructuredBuffer<float4> _Accum;
+RWTexture2D<float4> _Out;
+
+int _PrimCount;
+int _StaticCount;
+float4 _LightPos;
+float4 _LightPower;
+int _Photons;
+int _Bounces;
+int _Seed;
+int _AtlasW;
+int _AtlasH;
+int _Texels;
+float _InvK;
+float _Alpha;
+int _BlurR;
+float _EmissionScale;
+
+float nz(float x) { return x >= 0.0 ? max(x, 1e-7) : min(x, -1e-7); }
+
+float comp(float3 v, int k) { return k == 0 ? v.x : (k == 1 ? v.y : v.z); }
+
+bool emissive(uint i) { return abs(_Prims[i].alb.w - 1.0) < 0.5; }
+
+// расстояние до входа луча в примитив или -1
+float hitPrim(uint i, float3 o, float3 d)
+{
+    float3 ax = _Prims[i].ax.xyz;
+    float3 ay = _Prims[i].ay.xyz;
+    float3 az = cross(ax, ay);
+    float3 h = _Prims[i].h.xyz;
+    float3 p = o - _Prims[i].c.xyz;
+    float3 lo = float3(dot(p, ax), dot(p, ay), dot(p, az));
+    float3 ld = float3(dot(d, ax), dot(d, ay), dot(d, az));
+    if (_Prims[i].ax.w < 0.5)
+    {
+        float3 inv = float3(1.0 / nz(ld.x), 1.0 / nz(ld.y), 1.0 / nz(ld.z));
+        float3 t1 = (-h - lo) * inv;
+        float3 t2 = (h - lo) * inv;
+        float3 tn = min(t1, t2);
+        float3 tf = max(t1, t2);
+        float a = max(max(tn.x, tn.y), tn.z);
+        float b = min(min(tf.x, tf.y), tf.z);
+        return (b >= a && a > 1e-4) ? a : -1.0;
+    }
+    float3 ea = lo / h;
+    float3 eb = ld / h;
+    float A = dot(eb, eb);
+    float B = dot(ea, eb);
+    float C = dot(ea, ea) - 1.0;
+    float D = B * B - A * C;
+    if (D < 0.0) { return -1.0; }
+    float t = (-B - sqrt(D)) / A;
+    return t > 1e-4 ? t : -1.0;
+}
+
+float3 primNormal(uint i, float3 hp)
+{
+    float3 ax = _Prims[i].ax.xyz;
+    float3 ay = _Prims[i].ay.xyz;
+    float3 az = cross(ax, ay);
+    float3 h = _Prims[i].h.xyz;
+    float3 p = hp - _Prims[i].c.xyz;
+    float3 q = float3(dot(p, ax), dot(p, ay), dot(p, az));
+    float3 nl;
+    if (_Prims[i].ax.w < 0.5)
+    {
+        float3 rq = abs(q) / h;
+        if (rq.x >= rq.y && rq.x >= rq.z) { nl = float3(sign(q.x), 0.0, 0.0); }
+        else if (rq.y >= rq.z) { nl = float3(0.0, sign(q.y), 0.0); }
+        else { nl = float3(0.0, 0.0, sign(q.z)); }
+    }
+    else
+    {
+        nl = q / (h * h);
+    }
+    return normalize(ax * nl.x + ay * nl.y + az * nl.z);
+}
+
+// ближайшее попадание среди первых n примитивов: t и номер (или -1)
+void traceScene(float3 o, float3 d, float tmax, uint n, out float bestT, out int bestI)
+{
+    bestT = tmax;
+    bestI = -1;
+    [loop] for (uint i = 0u; i < n; i++)
+    {
+        if (emissive(i)) { continue; }
+        float t = hitPrim(i, o, d);
+        if (t > 0.0 && t < bestT) { bestT = t; bestI = (int)i; }
+    }
+}
+
+uint pcg(inout uint s)
+{
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+float rnd(inout uint s) { return float(pcg(s)) * (1.0 / 4294967296.0); }
+
+// локальные координаты точки на коробке: ось грани k, знак, номер грани, uv в 0..1
+struct FaceHit { int f; int k; float sg; float3 n; float2 uv; float3 q; };
+
+FaceHit faceAt(uint i, float3 hp)
+{
+    float3 ax = _Prims[i].ax.xyz;
+    float3 ay = _Prims[i].ay.xyz;
+    float3 az = cross(ax, ay);
+    float3 hh = _Prims[i].h.xyz;
+    float3 p = hp - _Prims[i].c.xyz;
+    float3 q = float3(dot(p, ax), dot(p, ay), dot(p, az));
+    float3 rq = abs(q) / hh;
+    int k = 2;
+    if (rq.x >= rq.y && rq.x >= rq.z) { k = 0; } else if (rq.y >= rq.z) { k = 1; }
+    float sg = comp(q, k) >= 0.0 ? 1.0 : -1.0;
+    float3 n = az;
+    if (k == 0) { n = ax; } else if (k == 1) { n = ay; }
+    int ua = k == 0 ? 2 : 0;
+    int va = k == 1 ? 2 : 1;
+    float2 uv = clamp(float2((comp(q, ua) + comp(hh, ua)) / (2.0 * comp(hh, ua)), (comp(q, va) + comp(hh, va)) / (2.0 * comp(hh, va))), 0.0, 0.9999);
+    FaceHit r;
+    r.f = (int)i * 6 + k * 2 + (sg > 0.0 ? 0 : 1);
+    r.k = k;
+    r.sg = sg;
+    r.n = n * sg;
+    r.uv = uv;
+    r.q = q;
+    return r;
+}
+
+float3 cosineDir(float3 n, inout uint s)
+{
+    float r1 = rnd(s);
+    float a = 6.2831853 * rnd(s);
+    float rr = sqrt(r1);
+    float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0.0, 1.0, 0.0)) : cross(n, float3(1.0, 0.0, 0.0)));
+    float3 b = cross(n, t);
+    return normalize(t * (rr * cos(a)) + b * (rr * sin(a)) + n * sqrt(max(0.0, 1.0 - r1)));
+}
+
+[numthreads(64, 1, 1)]
+void Trace(uint3 gid : SV_DispatchThreadID)
+{
+    uint id = gid.x;
+    if (id >= (uint)_Photons) { return; }
+    uint s = id * 1973u + (uint)_Seed * 9277u + 1u;
+    pcg(s);
+    pcg(s);
+    float z = 1.0 - 2.0 * rnd(s);
+    float ph = 6.2831853 * rnd(s);
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    float3 d = float3(r * cos(ph), z, r * sin(ph));
+    float3 o = _LightPos.xyz;
+    float3 pw = _LightPower.rgb;
+    bool spec = false;
+    uint diff = 0u;
+    uint numStatic = (uint)_StaticCount;
+    uint bounces = (uint)_Bounces;
+    [loop] for (int it = 0; it < 10; it++)
+    {
+        float ht;
+        int hidx;
+        traceScene(o, d, 1e4, (uint)_PrimCount, ht, hidx);
+        if (hidx < 0) { break; }
+        uint hi = (uint)hidx;
+        float3 hp = o + d * ht;
+        if (hi >= numStatic)
+        {
+            // герой и факел: отражают свет (тень и цветной отсвет), но в атлас не пишут
+            if (diff >= bounces) { break; }
+            diff++;
+            float3 cn = primNormal(hi, hp);
+            pw *= _Prims[hi].alb.rgb;
+            d = cosineDir(cn, s);
+            o = hp + cn * 1e-3;
+            continue;
+        }
+        FaceHit fh = faceAt(hi, hp);
+        float mat = _Prims[hi].alb.w;
+        if (mat > 1.5 && mat < 2.5 && fh.k == 2 && fh.sg > 0.0)
+        {
+            d = reflect(d, fh.n);
+            o = hp + fh.n * 1e-3;
+            pw *= _Prims[hi].alb.rgb;
+            spec = true;
+            continue;
+        }
+        if (mat > 2.5 && mat < 3.5 && fh.k == 2)
+        {
+            // тонкая линза: наклон луча меняется на -r/f
+            float3 ax = _Prims[hi].ax.xyz;
+            float3 ay = _Prims[hi].ay.xyz;
+            float3 az = cross(ax, ay);
+            float3 ld = float3(dot(d, ax), dot(d, ay), dot(d, az));
+            float sz = ld.z >= 0.0 ? 1.0 : -1.0;
+            float2 sl = ld.xy / max(abs(ld.z), 1e-4) - fh.q.xy / _Prims[hi].c.w;
+            float3 nl = normalize(float3(sl, sz));
+            d = ax * nl.x + ay * nl.y + az * nl.z;
+            o = hp + d * ((2.0 * _Prims[hi].h.z + 2e-3) / abs(nl.z));
+            pw *= _Prims[hi].alb.rgb;
+            spec = true;
+            continue;
+        }
+        if (diff > 0u || spec)
+        {
+            int4 rc = _Faces[fh.f].rect;
+            int tx = rc.x + (int)(fh.uv.x * (float)rc.z);
+            int ty = rc.y + (int)(fh.uv.y * (float)rc.w);
+            uint idx = (uint)(ty * _AtlasW + tx) * 3u;
+            float dth = rnd(s);
+            InterlockedAdd(_Acc[idx], (uint)(pw.r + dth));
+            InterlockedAdd(_Acc[idx + 1u], (uint)(pw.g + dth));
+            InterlockedAdd(_Acc[idx + 2u], (uint)(pw.b + dth));
+        }
+        if (diff >= bounces) { break; }
+        diff++;
+        pw *= _Prims[hi].alb.rgb;
+        d = cosineDir(fh.n, s);
+        o = hp + fh.n * 1e-3;
+    }
+}
+
+// сумма фотонов → освещённость, накопление между кадрами
+[numthreads(64, 1, 1)]
+void Resolve(uint3 gid : SV_DispatchThreadID)
+{
+    uint i = gid.x;
+    if (i >= (uint)_Texels) { return; }
+    int f = _TexFace[i];
+    if (f < 0) { return; }
+    uint b = i * 3u;
+    // каждый тексель обрабатывает один поток, атомарность здесь не нужна
+    uint r0 = _Acc[b];
+    uint g0 = _Acc[b + 1u];
+    uint b0 = _Acc[b + 2u];
+    _Acc[b] = 0u;
+    _Acc[b + 1u] = 0u;
+    _Acc[b + 2u] = 0u;
+    float3 e = float3((float)r0, (float)g0, (float)b0) * _InvK * _Faces[f].info.x;
+    _Accum[i] = lerp(_Accum[i], float4(e, 1.0), _Alpha);
+}
+
+// размытие внутри грани → текстура света. В отличие от веба сюда же умножается цвет грани и масштаб яркости:
+// штатный URP/Lit читает текстуру как карту свечения и на альбедо её не умножает
+[numthreads(8, 8, 1)]
+void Blur(uint3 gid : SV_DispatchThreadID)
+{
+    int2 p = int2(gid.xy);
+    if (p.x >= _AtlasW || p.y >= _AtlasH) { return; }
+    int f = _TexFace[p.y * _AtlasW + p.x];
+    if (f < 0) { return; }
+    int4 rc = _Faces[f].rect;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float ws = 0.0;
+    [loop] for (int dy = -_BlurR; dy <= _BlurR; dy++)
+    {
+        [loop] for (int dx = -_BlurR; dx <= _BlurR; dx++)
+        {
+            int2 q = p + int2(dx, dy);
+            if (q.x < rc.x || q.y < rc.y || q.x >= rc.x + rc.z || q.y >= rc.y + rc.w) { continue; }
+            float w = 1.0 / (1.0 + (float)(dx * dx + dy * dy));
+            sum += _Accum[q.y * _AtlasW + q.x].rgb * w;
+            ws += w;
+        }
+    }
+    _Out[p] = float4(sum / ws * _Faces[f].alb.rgb * _EmissionScale, 1.0);
+}

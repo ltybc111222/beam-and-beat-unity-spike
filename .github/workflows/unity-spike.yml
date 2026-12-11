@@ -1,4 +1,4 @@
-# Сборка Unity-половины спайка (каталог unity/) в APK. Редактора Unity локально нет,
+# Сборка Unity-половины спайка (каталог unity/): APK для Android и приложение для macOS. Редактора Unity локально нет,
 # поэтому собирает GameCI. Нужны секреты репозитория UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD.
 name: Unity-спайк
 
@@ -74,5 +74,64 @@ jobs:
         with:
           name: beambeat-unity-spike-apk
           path: build/Android/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  mac:
+    name: Приложение для macOS
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HAS_LICENSE: ${{ secrets.UNITY_LICENSE != '' && secrets.UNITY_EMAIL != '' && secrets.UNITY_PASSWORD != '' }}
+    steps:
+      - name: Проверка секретов
+        run: |
+          if [ "$HAS_LICENSE" != "true" ]; then
+            echo "::error::Нет секретов UNITY_LICENSE, UNITY_EMAIL, UNITY_PASSWORD. Сборка не запускается, чтобы не тратить попытки активации."
+            exit 1
+          fi
+
+      - name: Освободить диск
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Сборка приложения
+        uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00 # v4.8.2
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: unity
+          targetPlatform: StandaloneOSX
+          unityVersion: 6000.3.28f1
+          buildMethod: BeamBeat.Spike.EditorTools.SpikeBuild.Mac
+          buildName: BeamBeat
+          versioning: None
+          allowDirtyBuild: true
+
+      # архив сохраняет права на запуск: upload-artifact их теряет
+      - name: Упаковка
+        run: |
+          ls -la build/StandaloneOSX 2>/dev/null || { echo "каталога build/StandaloneOSX нет"; exit 1; }
+          file build/StandaloneOSX/BeamBeat.app/Contents/MacOS/* || true
+          tar -C build/StandaloneOSX -czf beambeat-unity-spike-mac.tar.gz BeamBeat.app
+          du -h beambeat-unity-spike-mac.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: beambeat-unity-spike-mac
+          path: beambeat-unity-spike-mac.tar.gz
           if-no-files-found: error
           retention-days: 14
