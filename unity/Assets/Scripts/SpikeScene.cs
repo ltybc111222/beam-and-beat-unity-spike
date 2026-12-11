@@ -39,6 +39,8 @@ namespace BeamBeat.Spike
         private float statT;
         private int frames;
         private double cpuSum;
+        private double mainSum;
+        private double renderSum;
         private double gpuSum;
         private int gpuSamples;
         private float worstMs;
@@ -148,7 +150,12 @@ namespace BeamBeat.Spike
             mainCamera.nearClipPlane = 0.3f;
             mainCamera.farClipPlane = 60f;
             mainCamera.allowHDR = true;
-            camGo.transform.position = new Vector3(0f, 17.5f, -3f);
+            // высота по самой тесной стороне: в портрете это ширина комнаты (9 м со стенами), в альбоме — глубина (13,5 м)
+            float tan = Mathf.Tan(mainCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float aspect = Screen.height > 0 ? (float)Screen.width / Screen.height : 0.45f;
+            float height = Mathf.Max(13.5f / (2f * tan), 9.2f / (2f * tan * aspect));
+            mainCamera.farClipPlane = height + 20f;
+            camGo.transform.position = new Vector3(0f, height, -height * 0.17f);
             camGo.transform.LookAt(new Vector3(0f, 0.5f, 0f), Vector3.forward);
             UniversalAdditionalCameraData camData = mainCamera.GetUniversalAdditionalCameraData();
             camData.renderPostProcessing = true;
@@ -271,8 +278,8 @@ namespace BeamBeat.Spike
             main.duration = 20f;
             main.startLifetime = 20f;
             main.startSpeed = 0.02f;
-            main.startSize = 0.02f;
-            main.startColor = new Color(1f, 0.85f, 0.6f, 0.35f);
+            main.startSize = 0.014f;
+            main.startColor = new Color(1f, 0.85f, 0.6f, 0.12f);
             main.maxParticles = particleCount;
             main.simulationSpace = ParticleSystemSimulationSpace.World;
             ParticleSystem.EmissionModule emission = ps.emission;
@@ -371,6 +378,9 @@ namespace BeamBeat.Spike
             if (FrameTimingManager.GetLatestTimings(1, timings) > 0)
             {
                 cpuSum += timings[0].cpuFrameTime;
+                // cpuFrameTime включает ожидание vsync, поэтому работу потоков считаем отдельно
+                mainSum += timings[0].cpuMainThreadFrameTime - timings[0].cpuMainThreadPresentWaitTime;
+                renderSum += timings[0].cpuRenderThreadFrameTime;
                 if (timings[0].gpuFrameTime > 0.0)
                 {
                     gpuSum += timings[0].gpuFrameTime;
@@ -385,21 +395,25 @@ namespace BeamBeat.Spike
             float fps = frames / statT;
             float frameMs = statT * 1000f / frames;
             double cpu = cpuSum / frames;
+            double cpuMain = mainSum / frames;
+            double cpuRender = renderSum / frames;
             double gpu = gpuSamples > 0 ? gpuSum / gpuSamples : -1.0;
             int w = (int)(Screen.width * renderScale);
             int h = (int)(Screen.height * renderScale);
             string json = string.Format(CultureInfo.InvariantCulture,
-                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\"}}",
+                "{{\"engine\":\"unity\",\"t\":{0:F0},\"fps\":{1:F1},\"frameMs\":{2:F2},\"worstMs\":{3:F1},\"cpuMs\":{4:F2},\"gpuMs\":{5:F2},\"w\":{6},\"h\":{7},\"mult\":{8},\"particles\":{9},\"off\":\"{10}\",\"gpu\":\"{11}\",\"api\":\"{12}\",\"cpuMainMs\":{13:F2},\"cpuRenderMs\":{14:F2}}}",
                 Time.realtimeSinceStartup, fps, frameMs, worstMs, cpu, gpu, w, h, mult,
-                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType);
+                off.Contains("particles") ? 0 : particleCount, string.Join(",", off), SystemInfo.graphicsDeviceName, SystemInfo.graphicsDeviceType, cpuMain, cpuRender);
             Debug.Log("BEAMBEAT STAT " + json);
             hudText = string.Format(CultureInfo.InvariantCulture,
-                "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU {6:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}",
-                w, h, mult, fps, frameMs, worstMs, cpu, gpu >= 0 ? gpu.ToString("F2", CultureInfo.InvariantCulture) + " мс" : "нет данных",
-                (off.Contains("particles") ? 0 : particleCount) >> 10, off.Count > 0 ? string.Join(", ", off) : "ничего");
+                "Unity URP · {0}×{1} · кадр ×{2}\n{3:F1} fps · кадр {4:F2} мс · худший {5:F1}\nCPU главный {6:F2} мс, рендер {10:F2} мс · GPU {7}\nпыли {8}K · выключено: {9}",
+                w, h, mult, fps, frameMs, worstMs, cpuMain, gpu >= 0 ? gpu.ToString("F2", CultureInfo.InvariantCulture) + " мс" : "нет данных",
+                (off.Contains("particles") ? 0 : particleCount) >> 10, off.Count > 0 ? string.Join(", ", off) : "ничего", cpuRender);
             statT = 0f;
             frames = 0;
             cpuSum = 0.0;
+            mainSum = 0.0;
+            renderSum = 0.0;
             gpuSum = 0.0;
             gpuSamples = 0;
             worstMs = 0f;
