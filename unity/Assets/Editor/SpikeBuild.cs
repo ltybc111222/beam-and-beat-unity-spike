@@ -25,7 +25,7 @@ namespace BeamBeat.Spike.EditorTools
         private const string ResourcesDir = "Assets/Resources/Spike";
         private const string ScenePath = "Assets/Spike.unity";
         private const string HallScenePath = "Assets/Hall.unity";
-        private static readonly string[] OwnShaders = { "BeamBeat/Concrete", "BeamBeat/Water", "BeamBeat/Dust", "BeamBeat/Shaft" };
+        private static readonly string[] OwnShaders = { "BeamBeat/Concrete", "BeamBeat/Water", "BeamBeat/Dust", "BeamBeat/Shaft", "BeamBeat/Beam" };
         private const string UrpPackage = "Packages/com.unity.render-pipelines.universal";
         private const string PhotonsPath = ResourcesDir + "/Photons.compute";
 
@@ -307,6 +307,7 @@ namespace BeamBeat.Spike.EditorTools
             var hallDust = new Material(FindShader("BeamBeat/Dust")) { name = "Dust" };
             Save(hallDust);
             Save(new Material(FindShader("BeamBeat/Shaft")) { name = "Shaft" });
+            Save(new Material(FindShader("BeamBeat/Beam")) { name = "Beam" });
         }
 
         /// <summary>бетонный класс; цвет линейный (как в данных уровня), в материал идёт его sRGB</summary>
@@ -345,15 +346,22 @@ namespace BeamBeat.Spike.EditorTools
             c.a = 0.45f;
             m.SetColor("_BaseColor", c);
             m.SetFloat("_Smoothness", 0.92f);
+            // кристалл зала светится стеклом по мере зарядки: вариант с эмиссией должен попасть в сборку
+            m.EnableKeyword("_EMISSION");
+            m.SetColor("_EmissionColor", Color.black);
             Save(m);
         }
 
-        /// <summary>карту света фотонов сцена подставляет в _EmissionMap: вариант с эмиссией должен быть в сборке</summary>
+        /// <summary>
+        /// карту света фотонов сцена подставляет в _EmissionMap и сама ставит _EmissionColor белым: вариант
+        /// с эмиссией должен быть в сборке. По умолчанию эмиссия чёрная: у штатного Lit карта по умолчанию белая,
+        /// и без фотонов (сцена без них, «Низкое») Plinth/DarkMetal/Brass светились белым
+        /// </summary>
         private static void PhotonReady(Material m)
         {
             m.EnableKeyword("_EMISSION");
             m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
-            m.SetColor("_EmissionColor", Color.white);
+            m.SetColor("_EmissionColor", Color.black);
         }
 
         private static Shader FindShader(string name)

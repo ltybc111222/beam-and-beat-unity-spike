@@ -83,6 +83,18 @@ namespace BeamBeat.Spike
         private float yawGoal;
         private Vector3 lastPos;
         private Light torch;
+        // головоломка зала: факел → линза → зеркало → кристалл (HallPuzzle), картинка луча и кристалла
+        private HallPuzzle puzzle;
+        private HallBeam beam;
+        private Material crystalMat, crystalCore;
+        private Light crystalLight;
+        private float crystalLightBase, crystalPower;
+        private int crystalPrim = -1;
+        private bool crystalShownLit;
+        private Vector3 torchWebPos;
+        /// <summary>куда светит фонарь (координаты стенда): поворот героя плюс поворот руки</summary>
+        private Vector3 torchWebDir = Vector3.forward;
+        private static readonly Color CrystalGlow = new Color(0.35f, 0.8f, 1f);
         private float torchBase;
         private SkylightData skySlit;
         private Vector3 torchOffset = new Vector3(-0.25f, 1.38f, 0.34f);
@@ -103,6 +115,16 @@ namespace BeamBeat.Spike
         private bool ceilingShown = true;
 
         private int stickFinger = -1;
+        // поворот фонаря пальцем справа: смещение от взгляда героя, герой не поворачивается и не идёт;
+        // палец снят — смещение плавно возвращается к нулю (решение автора)
+        private const float AimMax = 60f * Mathf.Deg2Rad;
+        /// <summary>доля ширины экрана, которую палец проходит на полный поворот AimMax</summary>
+        private const float AimSwipe = 0.25f;
+        private int aimFinger = -1;
+        private bool aimMouse;
+        private float aimOriginX;
+        private float aimGoal;
+        private float aim;
         private bool stickMouse;
         private Vector2 stickOrigin;
         private Vector2 stickNow;
@@ -193,6 +215,8 @@ namespace BeamBeat.Spike
             if (cs != null && SystemInfo.supportsComputeShaders)
             {
                 photons = new SpikePhotons(cs, data, PhotonDensity, PhotonCount, 1, 1, true);
+                photons.SplitStatic = true;
+                photons.Converge = 2;
             }
             else
             {
@@ -205,8 +229,10 @@ namespace BeamBeat.Spike
             Shader.SetGlobalVector(SkyColorId, Vector4.zero);
             Shader.SetGlobalVector(TorchColorId, Vector4.zero);
 
+            puzzle = new HallPuzzle(data);
             BuildPrims();
             BuildLights();
+            BuildPuzzle();
             BuildHero();
             Material water = BuildWater();
             BuildDust();
@@ -244,6 +270,12 @@ namespace BeamBeat.Spike
                 {
                     // невидимая ближняя стена держит героя: только коллайдер
                     if (blocks) Blocker(name, p);
+                    continue;
+                }
+
+                if (name == "crystal" && puzzle != null && puzzle.Valid)
+                {
+                    BuildCrystal(pi, p);
                     continue;
                 }
 
@@ -324,6 +356,72 @@ namespace BeamBeat.Spike
             }
         }
 
+        /// <summary>кристалл из синего стекла: светится по мере зарядки, зажжённый — источник света</summary>
+        private void BuildCrystal(int pi, PrimData p)
+        {
+            Material src = SurfaceMaterials.Load(SurfaceMaterials.GlassBlue) ?? Mat("Transparent");
+            GameObject go = SpikeMesh.Box("crystal", p, src);
+            MeshRenderer r = go.GetComponent<MeshRenderer>();
+            crystalMat = r.material;
+            crystalMat.EnableKeyword("_EMISSION");
+            crystalMat.SetColor("_EmissionColor", Color.black);
+            r.shadowCastingMode = ShadowCastingMode.Off;
+            // светящаяся сердцевина: прозрачное стекло умножает свою эмиссию на альфу, и заряд на нём почти не виден
+            var core = new PrimData
+            {
+                name = "crystal_core", c = p.c, ax = p.ax, ay = p.ay, az = p.az, alb = p.alb, mat = 1,
+                h = new[] { p.h[0] * 0.55f, p.h[1] * 0.7f, p.h[2] * 0.55f },
+            };
+            GameObject coreGo = SpikeMesh.Box("crystal_core", core, Mat("Emissive"));
+            MeshRenderer coreR = coreGo.GetComponent<MeshRenderer>();
+            crystalCore = coreR.material;
+            coreR.shadowCastingMode = ShadowCastingMode.Off;
+            crystalPrim = pi;
+            go.AddComponent<BoxCollider>();
+        }
+
+        /// <summary>головоломка с начала: кристалл не заряжен, его свет выключен (и у фотонов тоже)</summary>
+        private void BuildPuzzle()
+        {
+            if (puzzle == null || !puzzle.Valid) return;
+            Material beamSrc = Mat("Beam");
+            if (beamSrc != null && data.lights.Length > 0) beam = new HallBeam(beamSrc, Linear(C(data.lights[0].color)) * 0.6f, FxLayer);
+            ResetPuzzle();
+        }
+
+        private void ResetPuzzle()
+        {
+            if (puzzle == null || !puzzle.Valid) return;
+            puzzle.Reset();
+            crystalShownLit = true;
+            ShowCrystal(false);
+        }
+
+        private void ShowCrystal(bool lit)
+        {
+            if (lit == crystalShownLit) return;
+            crystalShownLit = lit;
+            if (crystalLight != null) crystalLight.enabled = lit;
+            // зажжённый кристалл светится: фотоны сквозь него (материал 1), его свет — статичный источник
+            photons?.SetStaticMat(crystalPrim, lit ? 1 : 4);
+            photons?.SetLightPower(1, lit ? crystalPower : 0f);
+        }
+
+        /// <summary>шаг головоломки и её картинка: луч, свечение кристалла по заряду</summary>
+        private void StepPuzzle(float dt, float flicker)
+        {
+            if (puzzle == null || !puzzle.Valid) return;
+            puzzle.Step(torchWebPos, torchWebDir, dt);
+            // ось пульсирует, а пятно синеет, когда кристалл заряжается (луч сильнее нужного)
+            float hit = puzzle.Lit ? 0.5f : Mathf.Clamp01((puzzle.FocusE / HallPuzzle.NeedE - 1f) * 2f);
+            beam?.Show(puzzle.Segments, flicker, hit, Linear(CrystalGlow));
+            ShowCrystal(puzzle.Lit);
+            float glow = puzzle.Lit ? 4f : 0.05f + 2.5f * puzzle.Charge * puzzle.Charge;
+            crystalMat?.SetColor("_EmissionColor", Linear(CrystalGlow) * (glow * 0.5f));
+            crystalCore?.SetColor("_EmissionColor", Linear(CrystalGlow) * glow);
+            if (crystalLight != null && puzzle.Lit) crystalLight.intensity = crystalLightBase;
+        }
+
         private static void Blocker(string name, PrimData p)
         {
             var go = new GameObject(name);
@@ -343,6 +441,12 @@ namespace BeamBeat.Spike
                 {
                     torch = light;
                     torchBase = light.intensity;
+                }
+                else
+                {
+                    crystalLight = light;
+                    crystalLightBase = light.intensity;
+                    crystalPower = l.power;
                 }
             }
 
@@ -555,15 +659,20 @@ namespace BeamBeat.Spike
             float px = hero.position.x, pz = -hero.position.z;
             float c = Mathf.Cos(yaw), s = Mathf.Sin(yaw);
             hero.rotation = Quaternion.LookRotation(SpikeMesh.Flip(new Vector3(s, 0f, c)), Vector3.up);
-            var torchWeb = new Vector3(px + c * torchOffset.x + s * torchOffset.z, torchOffset.y, pz - s * torchOffset.x + c * torchOffset.z);
+            // плечо поворачивается с героем, рука с фонарём — ещё на aim: фонарь идёт по дуге и светит вдоль руки
+            float ca = Mathf.Cos(yaw + aim), sa = Mathf.Sin(yaw + aim);
+            var torchWeb = new Vector3(px + c * torchOffset.x + sa * torchOffset.z, torchOffset.y, pz - s * torchOffset.x + ca * torchOffset.z);
+            torchWebPos = torchWeb;
+            torchWebDir = new Vector3(sa, 0f, ca);
             Vector3 torchUnity = SpikeMesh.Flip(torchWeb);
             if (torch != null) torch.transform.position = torchUnity;
             flame.position = torchUnity + new Vector3(0f, -0.02f, 0f);
             if (photons == null) return;
             var ax = new Vector3(c, 0f, -s);
             photons.MoveDynamic(0, new Vector3(px, 0.85f, pz), ax, Vector3.up);
-            photons.MoveDynamic(1, torchWeb + new Vector3(0f, -0.3f, 0f), ax, Vector3.up);
-            photons.MoveDynamic(2, torchWeb + new Vector3(0f, -0.02f, 0f), ax, Vector3.up);
+            var axHand = new Vector3(ca, 0f, -sa);
+            photons.MoveDynamic(1, torchWeb + new Vector3(0f, -0.3f, 0f), axHand, Vector3.up);
+            photons.MoveDynamic(2, torchWeb + new Vector3(0f, -0.02f, 0f), axHand, Vector3.up);
             photons.MoveLight(0, torchWeb);
         }
 
@@ -613,6 +722,69 @@ namespace BeamBeat.Spike
             return m > 1f ? v / m : v;
         }
 
+        /// <summary>
+        /// поворот фонаря: палец на правой половине экрана (не на столбце кнопок) ведёт смещение руки влево-вправо,
+        /// без хода и без поворота героя. Палец снят — смещение плавно уходит в ноль. На Mac — мышь справа или Q/E.
+        /// </summary>
+        private void Aim(float dt)
+        {
+            float full = Screen.width * AimSwipe;
+            float buttonsX = Screen.width - Screen.height / 20f * 6f;
+            bool held = false;
+            if (Input.touchSupported && Input.touchCount > 0 || aimFinger >= 0)
+            {
+                for (int i = 0; i < Input.touchCount; i++)
+                {
+                    Touch t = Input.GetTouch(i);
+                    if (t.phase == TouchPhase.Began && aimFinger < 0 && t.fingerId != stickFinger
+                        && t.position.x >= Screen.width * 0.5f && t.position.x < buttonsX)
+                    {
+                        aimFinger = t.fingerId;
+                        aimOriginX = t.position.x;
+                    }
+                    if (t.fingerId != aimFinger) continue;
+                    if (t.phase == TouchPhase.Ended || t.phase == TouchPhase.Canceled)
+                    {
+                        aimFinger = -1;
+                        continue;
+                    }
+                    held = true;
+                    aimGoal = Mathf.Clamp((t.position.x - aimOriginX) / full, -1f, 1f) * AimMax;
+                }
+                if (Input.touchCount == 0) aimFinger = -1;
+            }
+            else if (!Input.touchSupported)
+            {
+                Vector3 m = Input.mousePosition;
+                if (Input.GetMouseButtonDown(0) && m.x >= Screen.width * 0.5f && m.x < buttonsX)
+                {
+                    aimMouse = true;
+                    aimOriginX = m.x;
+                }
+                if (!Input.GetMouseButton(0)) aimMouse = false;
+                if (aimMouse)
+                {
+                    held = true;
+                    aimGoal = Mathf.Clamp((m.x - aimOriginX) / full, -1f, 1f) * AimMax;
+                }
+                float keys = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+                if (keys != 0f)
+                {
+                    held = true;
+                    aimGoal = keys * AimMax * 0.5f;
+                }
+            }
+            if (!held) aimGoal = 0f;
+            // палец ведёт руку быстро (~50 мс), возврат к нулю мягче (~100 мс), чтобы луч не дёргался;
+            // последние 0,3° — сразу в ноль, иначе хвост возврата тянется и пучок 8×8 ловит не тот луч
+            float rate = held ? 20f : 10f;
+            float next = aim + (aimGoal - aim) * (1f - Mathf.Exp(-rate * dt));
+            if (!held && Mathf.Abs(next) < 0.3f * Mathf.Deg2Rad) next = 0f;
+            if (next == aim) return;
+            aim = next;
+            moved = true;
+        }
+
         private void Walk(Vector2 stick, float dt)
         {
             if (stick == Vector2.zero) return;
@@ -644,6 +816,7 @@ namespace BeamBeat.Spike
             float dt = Mathf.Min(Time.deltaTime, 0.05f);
 
             Walk(Stick(), dt);
+            Aim(dt);
             Vector3 p = hero.position;
             float speed = dt > 0f ? new Vector2(p.x - lastPos.x, p.z - lastPos.z).magnitude / dt : 0f;
             lastPos = p;
@@ -664,11 +837,9 @@ namespace BeamBeat.Spike
                 foreach (Renderer r in ceiling) r.shadowCastingMode = ceilingShown ? ShadowCastingMode.On : ShadowCastingMode.ShadowsOnly;
             }
 
-            if (torch != null)
-            {
-                float t = Time.time;
-                torch.intensity = torchBase * (0.92f + 0.05f * Mathf.Sin(t * 11f) + 0.03f * Mathf.Sin(t * 23.7f));
-            }
+            float flicker = 0.92f + 0.05f * Mathf.Sin(Time.time * 11f) + 0.03f * Mathf.Sin(Time.time * 23.7f);
+            if (torch != null) torch.intensity = torchBase * flicker;
+            StepPuzzle(dt, flicker);
             // при ходьбе карта света пересчитывается через кадр: глаз этого не видит (накопление и так тянет
             // свет за факелом с запаздыванием), а GPU экономит половину цены фотонов
             SetLightGlobals();
@@ -683,8 +854,9 @@ namespace BeamBeat.Spike
             if (photons != null && !photonsPaused)
             {
                 // при ходьбе кадр света раскладывается на два кадра игры: трассировка, затем накопление и размытие
-                if (walking) photons.RunHalf((frameIndex & 1) == 0);
-                else photons.Run(1);
+                // и стоя тоже: пока свет сходится, полный кадр света с усилением в один кадр игры не влезал
+                // (зажигание кристалла, «На старт» — 32–41 мс); сошёлся — работы нет вовсе
+                photons.RunHalf((frameIndex & 1) == 0);
             }
             Stats();
         }
@@ -771,9 +943,19 @@ namespace BeamBeat.Spike
                 button = new GUIStyle(GUI.skin.button) { fontSize = Mathf.RoundToInt(u * 0.5f) };
             }
             GUI.Label(new Rect(u * 0.5f, u * 0.3f, Screen.width * 0.6f, u), stat, label);
+            if (puzzle != null && puzzle.Valid)
+            {
+                string crystalText = puzzle.Lit ? "Кристалл зажжён" :
+                    string.Format(CultureInfo.InvariantCulture, "Кристалл {0:F0} % · луч {1:F3} из {2:F3}", puzzle.Charge * 100f, puzzle.FocusE, HallPuzzle.NeedE);
+                if (Mathf.Abs(aim) > 0.5f * Mathf.Deg2Rad)
+                {
+                    crystalText += string.Format(CultureInfo.InvariantCulture, " · фонарь {0:+0;−0}°", aim * Mathf.Rad2Deg);
+                }
+                GUI.Label(new Rect(u * 0.5f, u * 1.3f, Screen.width * 0.6f, u), crystalText, label);
+            }
             if (cams == null) return;
 
-            float w = u * 5f, h = u * 1.1f, x = Screen.width - w - u * 0.5f, y = u * 0.4f, step = h + u * 0.2f;
+            float w = u * 5f, h = u * 1.05f, x = Screen.width - w - u * 0.5f, y = u * 0.3f, step = h + u * 0.18f;
             if (GUI.Button(new Rect(x, y, w, h), cams.Plan ? "Зал" : "План", button)) TogglePlan();
             y += step;
             if (GUI.Button(new Rect(x, y, w, h), "Герой 1/" + HeroFracs[heroFrac].ToString("F0", CultureInfo.InvariantCulture), button))
@@ -810,6 +992,13 @@ namespace BeamBeat.Spike
             if (data != null && data.start != null && GUI.Button(new Rect(x, y, w, h), "На старт", button))
             {
                 Place(data.start.x, data.start.z, data.start.yaw);
+                ResetPuzzle();
+            }
+            y += step;
+            if (data != null && data.heroAt != null && puzzle != null && puzzle.Valid && GUI.Button(new Rect(x, y, w, h), "К линзе", button))
+            {
+                // точка, где веб-стенд заряжал кристалл: факел смотрит в линзу, луч идёт по зеркалу к кристаллу
+                Place(data.heroAt.x, data.heroAt.z, data.heroAt.yaw);
             }
             y += step;
             if (photons != null && GUI.Button(new Rect(x, y, w, h), photonsPaused ? "Фотоны: стоп" : "Фотоны: да", button))

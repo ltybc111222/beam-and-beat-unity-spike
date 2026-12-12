@@ -19,7 +19,7 @@ namespace BeamBeat.Spike
         private const float MovingAlpha = 0.2f;
         /// <summary>как у веба: 15 кадров карта догоняет сцену, 60 усредняется, потом трассировка стоит</summary>
         public const int FlushFrames = 15;
-        public const int AverageFrames = 60;
+        public const int AverageFrames = 30;
         public const int SettleFrames = FlushFrames + AverageFrames;
         /// <summary>
         /// Экспозиция как у веба. Веб: цвет = альбедо × E / π, где E прямого света = мощность/4π × cos/d², и
@@ -59,10 +59,27 @@ namespace BeamBeat.Spike
         /// StaticFrames кадров подряд, потом размывается последний раз и замораживается: дальше фотоны гоняются
         /// только от подвижных. Герой статичный свет не заслоняет — его вклад в отражённый свет мал.
         /// </summary>
-        public const int StaticFrames = 240;
+        public const int StaticFrames = 60;
         /// <summary>предел истории подвижного света при ходьбе, кадров; стоя — HMaxStill. Сброс по плиткам (TileResolve)</summary>
         public const int DynHMax = 32;
         public const int HMaxStill = 256;
+        /// <summary>
+        /// Во сколько раз больше фотонов, пока свет сходится: статичный копится вчетверо гуще (и вчетверо короче),
+        /// подвижный — когда герой остановился. При ходьбе — обычная порция: там бюджет кадра уже занят.
+        /// </summary>
+        public const int StaticBoost = 4;
+        public const int ConvergeBoost = 3;
+        private int traceBoost = 1;
+        /// <summary>во сколько раз гуще трассировать подвижный свет, пока герой стоит и свет сходится</summary>
+        public int Converge { get; set; } = ConvergeBoost;
+        /// <summary>
+        /// пока статичный свет копится, статичный и подвижный свет трассируются через кадр, а не в одном кадре:
+        /// иначе зажигание кристалла и сброс складывали обе трассировки с усилением — кадр до 40 мс
+        /// </summary>
+        public bool SplitStatic { get; set; }
+        private bool staticTurn;
+        /// <summary>на старте статичный свет копится гуще (кадр ещё не важен), при перезапуске в игре — мягче</summary>
+        private int staticBoostNow = StaticBoost;
         private bool StaticActive => settle && staticLights > 0 && staticH < StaticFrames;
 
         private readonly ComputeShader cs;
@@ -362,8 +379,16 @@ namespace BeamBeat.Spike
             cs.SetFloat("_TargetCount", Denoise ? TargetCount : 0f);
             phaseDyn = !settle || still < SettleFrames || first;
             phaseStaticFiltered = false;
-            if (StaticActive)
+            bool doStatic = StaticActive;
+            if (SplitStatic && doStatic && phaseDyn && !first)
             {
+                staticTurn = !staticTurn;
+                doStatic = staticTurn;
+                phaseDyn = !staticTurn;
+            }
+            if (doStatic)
+            {
+                traceBoost = settle ? staticBoostNow : 1;
                 TraceLights(false);
                 Accumulate(accumS, momS, resetStatic, false, StaticFrames, false);
                 resetStatic = false;
@@ -379,8 +404,11 @@ namespace BeamBeat.Spike
                 phaseTiles = Denoise && settle;
                 // стоя история длинная всегда; при ходьбе без сброса по плиткам — прежние 5 кадров (α = 0,2)
                 phaseHMax = !settle ? 1f / MovingAlpha : still > FlushFrames ? HMaxStill : phaseTiles ? DynHMax : 1f / MovingAlpha;
+                // герой стоит (still растёт только без движения), свет догоняет — фотонов гуще
+                traceBoost = settle && still > 2 ? Converge : 1;
                 TraceLights(true);
             }
+            traceBoost = 1;
             pending = true;
         }
 
@@ -420,7 +448,8 @@ namespace BeamBeat.Spike
             {
                 if (moving[li] != dynamic) continue;
                 LightData l = lights[li];
-                int n = li == 0 ? Photons : Photons >> 1;
+                if (l.power <= 0f) continue;
+                int n = (li == 0 ? Photons : Photons >> 1) * traceBoost;
                 if (n <= 0) continue;
                 float pp = l.power / n * K;
                 cs.SetVector("_LightPos", new Vector4(l.pos[0], l.pos[1], l.pos[2], 0f));
@@ -455,6 +484,13 @@ namespace BeamBeat.Spike
         /// <summary>статика или статичные источники изменились (дверь, кристалл зажёгся): копить статичный свет заново</summary>
         public void InvalidateStatic()
         {
+            InvalidateStatic(2);
+        }
+
+        /// <param name="boost">во сколько раз гуще копить статичный свет: в игре кадр важнее скорости</param>
+        public void InvalidateStatic(int boost)
+        {
+            staticBoostNow = Mathf.Max(1, boost);
             staticH = 0;
             resetStatic = true;
             if (staticLights == 0) staticOut.SetData(new Vector4[texels]);
@@ -475,6 +511,33 @@ namespace BeamBeat.Spike
             packed[i] = p;
             prims.SetData(packed, i, i, 1);
             still = 0;
+        }
+
+        /// <summary>
+        /// Мощность источника изменилась (кристалл зажёгся): свет считается заново. Статичный источник остаётся
+        /// статичным — копится заново и замораживается.
+        /// </summary>
+        public void SetLightPower(int index, float power)
+        {
+            if (index >= lights.Length || Mathf.Approximately(lights[index].power, power)) return;
+            lights[index].power = power;
+            still = 0;
+            // историю подвижного света не сбрасываем: сброс разом по всему атласу растит радиус шумодава до
+            // предела у каждого текселя — кадр до 37 мс; где свет и правда изменился, сбросят плитки
+            if (!moving[index]) InvalidateStatic();
+        }
+
+        /// <summary>материал статичного примитива для фотонов (0 матовый, 1 светится — фотоны сквозь него, 4 кристалл)</summary>
+        public void SetStaticMat(int prim, int mat)
+        {
+            if (packed == null || prim < 0 || prim >= staticCount) return;
+            PrimGpu p = packed[prim];
+            if (Mathf.Approximately(p.alb.w, mat)) return;
+            p.alb.w = mat;
+            packed[prim] = p;
+            prims.SetData(packed, prim, prim, 1);
+            still = 0;
+            InvalidateStatic();
         }
 
         /// <summary>источник переехал (координаты стенда): свет начинает сходиться заново</summary>
