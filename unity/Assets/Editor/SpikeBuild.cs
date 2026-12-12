@@ -78,6 +78,16 @@ namespace BeamBeat.Spike.EditorTools
             Build(BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "build/StandaloneOSX/StandaloneOSX.app", ".app", ConfigureMac, ScenePath, typeof(SpikeScene), 4);
         }
 
+        /// <summary>
+        /// Зал (HallScene) на macOS: горизонтальное окно 1280×720 точек. Палец справа — мышь на правой половине
+        /// окна или Q/E, стик — мышь слева или WASD, T — план.
+        ///   -executeMethod BeamBeat.Spike.EditorTools.SpikeBuild.HallMac -customBuildPath build/StandaloneOSX/Hall.app
+        /// </summary>
+        public static void HallMac()
+        {
+            Build(BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "build/StandaloneOSX/Hall.app", ".app", ConfigureHallMac, HallScenePath, typeof(HallScene), 8);
+        }
+
         /// <param name="lightsPerObject">предел источников на объект: в зале их пять, в комнате замеров — два</param>
         private static void Build(BuildTarget target, BuildTargetGroup group, string fallbackPath, string extension, Action configurePlayer,
             string scenePath, Type sceneComponent, int lightsPerObject)
@@ -531,6 +541,16 @@ namespace BeamBeat.Spike.EditorTools
             PlayerSettings.defaultScreenHeight = 780;
             PlayerSettings.resizableWindow = true;
             SetMacArchitecture("x64ARM64");
+        }
+
+        private static void ConfigureHallMac()
+        {
+            ConfigureMac();
+            NamedBuildTarget standalone = NamedBuildTarget.Standalone;
+            PlayerSettings.SetApplicationIdentifier(standalone, "org.beambeat.hall");
+            PlayerSettings.productName = "BeamBeat Hall";
+            PlayerSettings.defaultScreenWidth = 1280;
+            PlayerSettings.defaultScreenHeight = 720;
         }
 
         /// <summary>
