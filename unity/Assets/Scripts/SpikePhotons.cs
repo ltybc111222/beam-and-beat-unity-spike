@@ -320,49 +320,94 @@ namespace BeamBeat.Spike
         /// </summary>
         public void Run(int repeats)
         {
-            if (settle && !first && still < SettleFrames) still++;
-            if (Settled) return;
+            // хвост раздельного кадра (RunHalf): фотоны уже в acc — сначала разобрать их
+            if (pending) FinishPhase();
+            if (!BeginFrame()) return;
             for (int rep = 0; rep < repeats; rep++)
             {
-                cs.SetFloat("_TargetCount", Denoise ? TargetCount : 0f);
-                bool dynActive = !settle || still < SettleFrames || first;
-                bool staticFiltered = false;
-                if (StaticActive)
-                {
-                    TraceLights(false);
-                    Accumulate(accumS, momS, resetStatic, false, StaticFrames, false);
-                    resetStatic = false;
-                    staticH++;
-                    if (staticH % StaticFilterEvery == 1 || staticH >= StaticFrames)
-                    {
-                        Filter(accumS, 0);
-                        staticFiltered = true;
-                    }
-                }
-                if (dynActive)
-                {
-                    TraceLights(true);
-                    bool tilesOn = Denoise && settle;
-                    // стоя история длинная всегда; при ходьбе без сброса по плиткам — прежние 5 кадров (α = 0,2)
-                    float hMax = !settle ? 1f / MovingAlpha : still > FlushFrames ? HMaxStill : tilesOn ? DynHMax : 1f / MovingAlpha;
-                    if (tilesOn)
-                    {
-                        cs.SetInt("_Reset", resetDyn ? 1 : 0);
-                        cs.SetFloat("_HMax", hMax);
-                        cs.Dispatch(kTileResolve, (tileCount + 63) / 64, 1, 1);
-                    }
-                    Accumulate(accumD, momD, resetDyn, tilesOn, hMax, false);
-                    resetDyn = false;
-                }
-                else if (staticFiltered)
-                {
-                    // пирамиду занимал статичный свет: собрать заново из готового подвижного накопления
-                    Accumulate(accumD, momD, false, false, 1f, true);
-                }
-                if (dynActive || staticFiltered) Filter(accumD, 1);
-                first = false;
-                frame++;
+                TracePhase();
+                FinishPhase();
             }
+        }
+
+        /// <summary>
+        /// Тот же кадр света, разложенный на два кадра игры: в первом трассировка, во втором накопление и
+        /// размытие. При ходьбе свет и так считается через кадр, но целиком: кадр с фотонами вылезал за vsync
+        /// (19 мс, 40 fps), соседний пустовал. Так нагрузка ровная.
+        /// </summary>
+        public void RunHalf(bool traceFrame)
+        {
+            if (!traceFrame)
+            {
+                if (pending) FinishPhase();
+                return;
+            }
+            if (pending) FinishPhase();
+            if (!BeginFrame()) return;
+            TracePhase();
+        }
+
+        private bool pending, phaseDyn, phaseStaticFiltered, phaseTiles;
+        private float phaseHMax;
+
+        private bool BeginFrame()
+        {
+            if (settle && !first && still < SettleFrames) still++;
+            return !Settled;
+        }
+
+        /// <summary>фотоны в acc (статичный свет копится сразу: acc общий, его надо освободить до подвижного)</summary>
+        private void TracePhase()
+        {
+            cs.SetFloat("_TargetCount", Denoise ? TargetCount : 0f);
+            phaseDyn = !settle || still < SettleFrames || first;
+            phaseStaticFiltered = false;
+            if (StaticActive)
+            {
+                TraceLights(false);
+                Accumulate(accumS, momS, resetStatic, false, StaticFrames, false);
+                resetStatic = false;
+                staticH++;
+                if (staticH % StaticFilterEvery == 1 || staticH >= StaticFrames)
+                {
+                    Filter(accumS, 0);
+                    phaseStaticFiltered = true;
+                }
+            }
+            if (phaseDyn)
+            {
+                phaseTiles = Denoise && settle;
+                // стоя история длинная всегда; при ходьбе без сброса по плиткам — прежние 5 кадров (α = 0,2)
+                phaseHMax = !settle ? 1f / MovingAlpha : still > FlushFrames ? HMaxStill : phaseTiles ? DynHMax : 1f / MovingAlpha;
+                TraceLights(true);
+            }
+            pending = true;
+        }
+
+        /// <summary>накопление подвижного света, пирамида и размытие в текстуру</summary>
+        private void FinishPhase()
+        {
+            pending = false;
+            cs.SetFloat("_TargetCount", Denoise ? TargetCount : 0f);
+            if (phaseDyn)
+            {
+                if (phaseTiles)
+                {
+                    cs.SetInt("_Reset", resetDyn ? 1 : 0);
+                    cs.SetFloat("_HMax", phaseHMax);
+                    cs.Dispatch(kTileResolve, (tileCount + 63) / 64, 1, 1);
+                }
+                Accumulate(accumD, momD, resetDyn, phaseTiles, phaseHMax, false);
+                resetDyn = false;
+            }
+            else if (phaseStaticFiltered)
+            {
+                // пирамиду занимал статичный свет: собрать заново из готового подвижного накопления
+                Accumulate(accumD, momD, false, false, 1f, true);
+            }
+            if (phaseDyn || phaseStaticFiltered) Filter(accumD, 1);
+            first = false;
+            frame++;
         }
 
         /// <summary>фотоны подвижных (dynamic) или статичных источников в acc</summary>

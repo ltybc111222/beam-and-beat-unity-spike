@@ -36,7 +36,7 @@ namespace BeamBeat.Spike
         private const int WaterLayer = 4;
         /// <summary>встроенный слой TransparentFX: пыль и столб света, их нет в отражении</summary>
         private const int FxLayer = 1;
-        private const float StatPeriod = 5f;
+        private const float StatPeriod = 2f;
         private static readonly int TorchPosId = Shader.PropertyToID("_BB_TorchPos");
         private static readonly int TorchColorId = Shader.PropertyToID("_BB_TorchColor");
         private static readonly int SkySlitId = Shader.PropertyToID("_BB_SkySlit");
@@ -69,6 +69,11 @@ namespace BeamBeat.Spike
         private Renderer shaft;
         private ReflectionProbe probe;
         private bool probeAfterSettle;
+        /// <summary>проба отражений: 0 — 128², 1 — 64², 2 — выключена (кнопка «Проба», замер цены глянца)</summary>
+        private int probeMode;
+        /// <summary>фотоны на паузе (кнопка «Фотоны»): замер, сколько стоит их пересчёт в данной точке</summary>
+        private bool photonsPaused;
+        private static readonly string[] ProbeModes = { "128", "64", "нет" };
         private bool dustOn = true;
         private Transform hero;
         private Transform flame;
@@ -675,7 +680,12 @@ namespace BeamBeat.Spike
                 probe?.RenderProbe();
             }
             frameIndex++;
-            if (photons != null && (!walking || (frameIndex & 1) == 0)) photons.Run(1);
+            if (photons != null && !photonsPaused)
+            {
+                // при ходьбе кадр света раскладывается на два кадра игры: трассировка, затем накопление и размытие
+                if (walking) photons.RunHalf((frameIndex & 1) == 0);
+                else photons.Run(1);
+            }
             Stats();
         }
 
@@ -717,11 +727,13 @@ namespace BeamBeat.Spike
             if (Time.realtimeSinceStartup % StatPeriod < statT)
             {
                 Debug.Log(string.Format(CultureInfo.InvariantCulture,
-                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6},\"scale\":{7},\"lightSettled\":{8},\"walkFrames\":{9},\"dust\":{10},\"denoise\":{11},\"columns\":\"{12}\"}}",
+                    "BEAMBEAT HALL {{\"fps\":{0:F1},\"gpuMs\":{1:F2},\"plan\":{2},\"hero\":{3},\"camH\":{4},\"relief\":{5},\"refl\":{6},\"scale\":{7},\"lightSettled\":{8},\"walkFrames\":{9},\"dust\":{10},\"denoise\":{11},\"columns\":\"{12}\",\"probe\":\"{13}\",\"photons\":{14},\"heroX\":{15},\"heroZ\":{16}}}",
                     fps, gpu, cams.Plan ? "true" : "false", HeroFracs[heroFrac], CamHeights[camHeight],
                     reliefOn ? "true" : "false", reflection != null && reflection.On ? "true" : "false", Scales[scale],
                     photons != null && photons.Settled ? "true" : "false", walkFrames, dust != null && dustOn ? "true" : "false",
-                    photons != null && photons.Denoise ? "true" : "false", ColumnModes[columnMode]));
+                    photons != null && photons.Denoise ? "true" : "false", ColumnModes[columnMode], ProbeModes[probeMode],
+                    photonsPaused ? "false" : "true", hero.position.x.ToString("F1", CultureInfo.InvariantCulture),
+                    (-hero.position.z).ToString("F1", CultureInfo.InvariantCulture)));
                 walkFrames = 0;
             }
             statT = 0f;
@@ -761,7 +773,7 @@ namespace BeamBeat.Spike
             GUI.Label(new Rect(u * 0.5f, u * 0.3f, Screen.width * 0.6f, u), stat, label);
             if (cams == null) return;
 
-            float w = u * 5f, h = u * 1.3f, x = Screen.width - w - u * 0.5f, y = u * 0.4f, step = h + u * 0.25f;
+            float w = u * 5f, h = u * 1.1f, x = Screen.width - w - u * 0.5f, y = u * 0.4f, step = h + u * 0.2f;
             if (GUI.Button(new Rect(x, y, w, h), cams.Plan ? "Зал" : "План", button)) TogglePlan();
             y += step;
             if (GUI.Button(new Rect(x, y, w, h), "Герой 1/" + HeroFracs[heroFrac].ToString("F0", CultureInfo.InvariantCulture), button))
@@ -793,6 +805,27 @@ namespace BeamBeat.Spike
                 dust.On = dustOn;
                 if (shaftDust != null) shaftDust.On = dustOn;
                 if (shaft != null) shaft.enabled = dustOn;
+            }
+            y += step;
+            if (data != null && data.start != null && GUI.Button(new Rect(x, y, w, h), "На старт", button))
+            {
+                Place(data.start.x, data.start.z, data.start.yaw);
+            }
+            y += step;
+            if (photons != null && GUI.Button(new Rect(x, y, w, h), photonsPaused ? "Фотоны: стоп" : "Фотоны: да", button))
+            {
+                photonsPaused = !photonsPaused;
+            }
+            y += step;
+            if (probe != null && GUI.Button(new Rect(x, y, w, h), "Проба: " + ProbeModes[probeMode], button))
+            {
+                probeMode = (probeMode + 1) % ProbeModes.Length;
+                probe.enabled = probeMode != 2;
+                if (probe.enabled)
+                {
+                    probe.resolution = probeMode == 0 ? 128 : 64;
+                    probe.RenderProbe();
+                }
             }
             y += step;
             if (columns.Count > 0 && GUI.Button(new Rect(x, y, w, h), "Колонны: " + ColumnModes[columnMode], button))
