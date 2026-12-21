@@ -1,0 +1,77 @@
+# .ipa игры из готового Xcode-проекта (копия: beam-and-beat tools/ios/ipa-prebuilt.yml, источник правды там).
+# Xcode-проект собирает Unity на Маке автора (SliceBuild.SliceIOS), Xcode там не стоит — xcodebuild делает
+# macOS-раннер этого публичного зеркала (минуты бесплатные). Обмен идёт через ЧЕРНОВИК релиза: его и файлы в нём
+# видит только владелец репо, исходники игры в публичный доступ не попадают. Запуск — tools/ios/ipa-from-mac.sh.
+name: .ipa из Xcode-проекта
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег черновика релиза с xcode.tar.gz (вида ipa-…)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-prebuilt
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    name: .ipa без подписи
+    # Unity 6.3 требует Xcode 16+; в macos-15 он по умолчанию
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Проверка тега
+        run: |
+          [[ "$TAG" =~ ^ipa-[A-Za-z0-9._-]+$ ]] || { echo "::error::тег должен быть вида ipa-…"; exit 1; }
+
+      - name: Xcode-проект из черновика релиза
+        run: |
+          gh release download "$TAG" --pattern 'xcode.tar.gz' --dir "$RUNNER_TEMP"
+          mkdir -p xcode
+          tar -C xcode -xzf "$RUNNER_TEMP/xcode.tar.gz"
+          rm "$RUNNER_TEMP/xcode.tar.gz"
+          # права на исполняемые файлы IL2CPP могли потеряться (рецепт GameCI для iOS)
+          find xcode -type f \( -name '*.sh' -o -iname 'usymtool*' -o -name 'il2cpp' \) -exec chmod +x {} +
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      # без подписи: CODE_SIGNING_ALLOWED=NO; подпись бесплатным Apple ID делает Sideloadly на Маке
+      - name: Сборка .ipa
+        working-directory: xcode
+        run: |
+          log="$RUNNER_TEMP/xcodebuild.log"
+          code=0
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Game.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            > "$log" 2>&1 || code=$?
+          grep -E "error:|\*\* [A-Z ]+ \*\*" "$log" | tail -n 60 || true
+          if [ "$code" -ne 0 ]; then tail -n 200 "$log"; exit 1; fi
+          app=$(find "$RUNNER_TEMP/Game.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          [ -n "$app" ] || { echo "::error::В архиве нет .app"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/BeamBeat-unsigned.ipa" Payload)
+          du -h "$GITHUB_WORKSPACE/BeamBeat-unsigned.ipa"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' \
+            -c 'Print :CFBundleVersion' -c 'Print :MinimumOSVersion' -c 'Print :UIRequiresFullScreen' "$app/Info.plist" || true
+
+      - name: .ipa в тот же черновик
+        run: gh release upload "$TAG" BeamBeat-unsigned.ipa --clobber
+
+      # журнал — в тот же черновик, а не в артефакт: артефакты публичного репо видят все
+      - name: Журнал xcodebuild
+        if: failure()
+        run: |
+          [ -f "$RUNNER_TEMP/xcodebuild.log" ] && gh release upload "$TAG" "$RUNNER_TEMP/xcodebuild.log" --clobber || true
